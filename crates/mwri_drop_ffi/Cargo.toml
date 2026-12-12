@@ -15,7 +15,7 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
-mwri_drop_core = { path = "../mwri_drop_core" }
+mwri_drop_core = { version = "0.1.0", path = "../mwri_drop_core" }
 uniffi = { version = "0.28", features = ["cli"] }
 tokio.workspace = true
 serde.workspace = true

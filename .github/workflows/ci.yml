@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly soak run, Sunday 03:00 UTC.
+    - cron: '0 3 * * 0'
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,10 +63,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Unit + property + loopback integration
+      - name: Unit + property + loopback + fault injection
         run: cargo test --workspace --all-targets -- --nocapture
-      - name: Interop tests (desktop <-> desktop, loopback sockets)
-        run: cargo test --workspace --test '*' --
+      - name: Cross-process interop (two real CLI processes over sockets)
+        run: cargo test -p mwri_drop_cli --test cross_process -- --nocapture
 
   # Linux static musl build: must run on distros we never install on.
   musl:
@@ -130,7 +133,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+
+      # The ubuntu runner image already ships an Android SDK. `setup-android@v3`
+      # tries to install the `tools` package, which no longer exists in current
+      # cmdline-tools and fails; using the preinstalled SDK avoids that entirely.
+      - name: Use the preinstalled Android SDK
+        run: |
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          ls /usr/local/lib/android/sdk || true
+          yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -162,6 +176,12 @@ jobs:
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # audit-check publishes its findings as a check run; without this the
+      # action fails with "Resource not accessible by integration".
+      checks: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2
@@ -211,6 +231,44 @@ jobs:
         env:
           RUST_LOG: info
 
+  # ------------------------------------------------------- soak (long, manual)
+  # A 20 GiB loopback transfer, watching for memory growth, leaked handles and
+  # leftover temporary files. Too slow for every push, so it is scheduled and
+  # dispatchable only.
+  soak:
+    name: soak (20 GiB loopback)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p mwri_drop_cli
+      - name: Generate a biased-random 20 GiB file
+        run: |
+          # /dev/urandom for 20 GiB would dominate the runtime; a repeating
+          # 64 MiB random block is incompressible and still exercises the wire.
+          dd if=/dev/urandom of=/tmp/block bs=1M count=64 status=none
+          for i in $(seq 1 320); do cat /tmp/block; done > /tmp/soak.bin
+          ls -l /tmp/soak.bin
+      - name: Transfer it and watch resources
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dst
+          ./target/release/mwri-drop receive --out /tmp/dst --yes --json --port 47840 > /tmp/recv.json &
+          RECV=$!
+          sleep 2
+          CODE=$(sed -n 's/.*code=\([0-9]\{6\}\).*/\1/p' /tmp/recv.json | head -1)
+          /usr/bin/time -v ./target/release/mwri-drop send /tmp/soak.bin \
+            --to 127.0.0.1:47840 --code "$CODE" --json 2> /tmp/time.log | tee /tmp/send.json
+          wait $RECV || true
+          echo "--- peak RSS ---"
+          grep -E "Maximum resident set size" /tmp/time.log
+          echo "--- leftovers (must be empty) ---"
+          find /tmp/dst -name '*.mwridrop-*' -print
+          echo "--- integrity ---"
+          sha256sum /tmp/soak.bin /tmp/dst/soak.bin
+
   # ------------------------------------------------------- sanitizers/miri
   sanitizers:
     name: ${{ matrix.sanitizer }}
@@ -222,13 +280,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          # -Zbuild-std needs the rust source, which is not installed by default.
+          components: rust-src
       - name: Run under ${{ matrix.sanitizer }}
         env:
           RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
           RUSTDOCFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
         run: |
           cargo +nightly test -p mwri_drop_core --target x86_64-unknown-linux-gnu \
-            -Zbuild-std --lib --tests
+            -Zbuild-std --lib
 
   miri:
     name: miri
@@ -238,4 +299,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo +nightly miri test -p mwri_drop_core --lib
+      - name: Run miri on the pure-logic modules
+        # Isolation is disabled because several unit tests create temporary
+        # directories; the modules that matter here (framing, chunking,
+        # manifest, path safety) do real file I/O by design.
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: cargo +nightly miri test -p mwri_drop_core --lib

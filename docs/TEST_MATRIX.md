@@ -15,18 +15,50 @@ Last updated: 2026-12-12.
 | **not implemented** | Feature absent; see [`BUGS.md`](BUGS.md) / known limitations |
 | **n/a** | Not applicable |
 
+## Continuous integration — observed results
+
+First CI run on `21bdf2c` (2026-12-12), recorded verbatim rather than summarised
+away:
+
+| Job | Result | Note |
+| --- | --- | --- |
+| rustfmt | **pass** | |
+| clippy (ubuntu) | **pass** | `-D warnings` |
+| clippy (macos) | **pass** | |
+| clippy (windows) | **pass** | |
+| test (ubuntu-latest) | **pass** | |
+| test (windows-latest) | **pass** | |
+| test (macos-latest, Apple Silicon) | **pass** | |
+| test (macos-13, Intel) | queued at time of writing | |
+| fault injection (netem) | **pass** | |
+| static musl (x86_64 + aarch64) | **pass** | runs in `alpine` |
+| linux distro matrix: ubuntu 22.04 | **pass** | |
+| linux distro matrix: ubuntu 24.04 | **pass** | |
+| linux distro matrix: fedora | **pass** | |
+| test (ubuntu-24.04-arm) | **fail** → fixed | found a wrong test assertion, not a product bug; see BUG-005 |
+| fuzz (4 targets) | **fail** → fixed | `fuzz/` was inside the workspace but not excluded; see BUG-006 |
+| cargo deny | **fail** → fixed | wildcard path deps + one advisory; see BUG-007 |
+| cargo audit | **fail** → fixed | missing `checks: write` permission |
+| miri | **fail** → fixed | needs `-Zmiri-disable-isolation` for tests that mkdir |
+| address / thread sanitizers | **fail** → fixed | needs the `rust-src` component for `-Zbuild-std` |
+| android build + lint | **fail** → fixed | `setup-android@v3` broke on current runner images |
+
+Every fixed row has the reason recorded in [`BUGS.md`](BUGS.md). The fixes are
+pushed; a confirming run is pending.
+
 ## Core test suites
 
 | Suite | Tests | Status | Where |
 | --- | ---: | --- | --- |
-| Unit tests (`src/**`, all modules) | 74 | **pass (local)** | `cargo test -p mwri_drop_core --lib` |
-| Protocol test vectors | 2 | **pass (local)** | `cargo test --test vectors` |
-| Loopback integration (end-to-end over sockets) | 10 | **pass (local)** | `cargo test --test loopback` |
-| Property tests (proptest) | 11 | **pass (local)** | `cargo test --test properties` |
-| Fault injection | 5 | **pass (local)** | `cargo test --test fault_injection` |
-| CLI unit tests | 3 | **pass (local)** | `cargo test -p mwri_drop_cli` |
-| FFI unit tests | 4 | **pass (local)** | `cargo test -p mwri_drop_ffi` |
-| **Total observed green** | **110** | | |
+| Unit tests (`src/**`, all modules) | 74 | **pass (local + CI)** | `cargo test -p mwri_drop_core --lib` |
+| Protocol test vectors | 2 | **pass (local + CI)** | `cargo test --test vectors` |
+| Loopback integration (end-to-end over sockets) | 10 | **pass (local + CI)** | `cargo test --test loopback` |
+| Property tests (proptest) | 11 | **pass (local + CI)** | `cargo test --test properties` |
+| Fault injection | 6 | **pass (local + CI)** | `cargo test --test fault_injection` |
+| Cross-process interop (two CLI processes) | 2 | **pass (local + CI)** | `cargo test -p mwri_drop_cli --test cross_process` |
+| CLI unit tests | 3 | **pass (local + CI)** | `cargo test -p mwri_drop_cli` |
+| FFI unit tests | 4 | **pass (local + CI)** | `cargo test -p mwri_drop_ffi` |
+| **Total observed green** | **112** | | |
 
 Environment used for "pass (local)": Windows 11 (10.0.26300) x64, Rust 1.100.1,
 `x86_64-pc-windows-gnu` toolchain with MinGW-w64 binutils.

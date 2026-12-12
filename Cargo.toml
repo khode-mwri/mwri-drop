@@ -5,6 +5,10 @@ members = [
     "crates/mwri_drop_cli",
     "crates/mwri_drop_ffi",
 ]
+# `fuzz` is a cargo-fuzz project with its own lockfile and nightly-only
+# sanitizer flags; it must not be a workspace member. `android` holds the
+# Gradle project, not Rust.
+exclude = ["fuzz", "android"]
 
 [workspace.package]
 version = "0.1.0"

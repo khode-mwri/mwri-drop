@@ -131,6 +131,94 @@ attention as the reverse.
 
 ---
 
+## BUG-007 — `cargo deny` blocked the build on two real findings
+
+**Area:** CI / supply chain
+**Debug pass:** 3 (first CI run)
+**Severity:** medium — the gate was correct, the configuration was not
+
+**Symptom.** `cargo deny` failed with `advisories FAILED, bans FAILED`.
+
+**Root cause, part 1 — wildcard dependencies.** `bans.wildcards = "deny"`
+flagged `mwri_drop_core = { path = "..." }` in three manifests, because a path
+dependency without a `version` is treated as `*`. Fixed by adding
+`version = "0.1.0"` next to every path dependency, which is also better
+practice: it documents the API contract the dependent expects.
+
+**Root cause, part 2 — a genuine advisory.** `RUSTSEC-2026-0620`: a scalar
+multiplication bug in `curve25519-dalek`'s AVX-512 backend, reached through
+`spake2`, which pins dalek 4.x. This is the one finding in this log that is
+about a real dependency rather than our own code.
+
+**Assessment.** Not reachable in this project. The AVX-512 backend is only
+compiled with `--cfg curve25519_dalek_backend="avx512"`, with
+`target_feature=+avx512ifma,+avx512vl`, or with `-C target-cpu=native` on an
+AVX-512 host — none of which this workspace does. The `serial`/`fiat` backend
+is selected.
+
+**Fix.** Recorded as an explicit, documented `ignore` in `deny.toml` with the
+reason and a removal condition (drop it when `spake2` moves to dalek
+>= 5.1.0). Suppressing a crypto advisory silently would be indefensible;
+suppressing it with the reasoning and the exit condition in the same file is
+the honest option.
+
+**Follow-up.** Track `spake2` upstream for a dalek 5.x release.
+
+---
+
+## BUG-006 — The fuzz targets never actually ran
+
+**Area:** CI / fuzzing
+**Debug pass:** 3 (first CI run)
+**Severity:** high for confidence — a gate that silently does nothing is worse
+than no gate
+
+**Symptom.** All four fuzz jobs failed instantly with:
+
+```
+error: current package believes it's in a workspace when it's not
+```
+
+**Root cause.** `fuzz/Cargo.toml` sits under the workspace root, so Cargo
+treats it as a member — but it was not listed in `workspace.members`, and
+`cargo-fuzz` builds it with its own manifest. Cargo refuses to build a package
+that is inside a workspace directory but not a member.
+
+**Fix.** Added `exclude = ["fuzz", "android"]` to the workspace. `fuzz` is a
+cargo-fuzz project with its own lockfile and nightly sanitizer flags; `android`
+holds Gradle, not Rust.
+
+**Regression test.** CI itself — the fuzz jobs now reach the actual fuzzing
+loop.
+
+---
+
+## BUG-005 — A fault-injection test asserted the wrong invariant
+
+**Area:** tests / transfer finalisation
+**Debug pass:** 3 (first CI run, `ubuntu-24.04-arm`)
+**Severity:** medium — the product was right, the test was wrong
+
+**Symptom.** On the slower ARM runner, `exhausted_retries_leave_no_bad_file`
+failed with "a failed transfer left a file that looks complete".
+
+**Root cause.** The test asserted that when `send_to` returns an error, no
+final file may exist. That is not the invariant. Finalisation is
+receiver-driven: if every chunk was verified and the whole-file hash matched,
+the receiver renames the partial into place — and the *sender* can still see an
+error afterwards if the control channel drops. A correctly finalised file in
+that state is a success, not a corruption. The test only passed on faster x64
+machines because the sender errored before the receiver finished.
+
+**Fix.** Assert what actually matters: if a final file exists, its SHA-256 must
+match the source; if it does not exist, the sender must have errored. Never a
+final file with wrong bytes.
+
+**Regression test.** `exhausted_retries_leave_no_corrupt_file`, which now
+expresses the invariant instead of a timing-dependent shortcut.
+
+---
+
 ## Known limitations carried forward
 
 Not bugs, but things a reader should not have to discover by surprise:

@@ -1,7 +1,21 @@
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+    # RUSTSEC-2026-0620: scalar multiplication bug in curve25519-dalek's
+    # AVX-512 backend. Reached through spake2, which pins dalek 4.x.
+    #
+    # Not exploitable in this project: the AVX-512 backend is only compiled
+    # when the crate is built with `--cfg curve25519_dalek_backend="avx512"`,
+    # or with `target_feature=+avx512ifma,+avx512vl`, or with
+    # `-C target-cpu=native` on an AVX-512 host, and only on nightly for the
+    # 4.2-5.0 range. This workspace builds on stable with no target-cpu
+    # override, so the serial/fiat backend is selected.
+    #
+    # Removal condition: drop this entry when spake2 ships against
+    # curve25519-dalek >= 5.1.0. Documented in docs/SECURITY.md.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 version = 2

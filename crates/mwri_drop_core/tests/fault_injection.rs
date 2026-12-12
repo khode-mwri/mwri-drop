@@ -206,10 +206,17 @@ async fn corrupted_chunk_is_repaired_not_accepted() {
     assert_eq!(report.bytes_sent, rrep.bytes_received);
 }
 
-/// Corrupting a chunk and refusing to retry (retry budget exhausted) must
-/// fail cleanly and leave a resumable state, never a bad final file.
+/// A transfer that ends in an error must never leave a *corrupt* file behind.
+///
+/// Note the precise invariant: a file that the receiver already verified and
+/// renamed into place is legitimately complete, even if the sender then saw an
+/// error (the failure can happen after finalisation, when the control channel
+/// drops). What must never happen is a final file whose bytes are wrong. An
+/// earlier version of this test asserted "no file at all", which was wrong and
+/// failed on slower runners where the receiver got further before the sender
+/// gave up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exhausted_retries_leave_no_bad_file() {
+async fn exhausted_retries_leave_no_corrupt_file() {
     let fx = Fixture::new();
     let payload: Vec<u8> = vec![9u8; 5 * 1024 * 1024];
     fx.write("big.bin", &payload);
@@ -226,18 +233,23 @@ async fn exhausted_retries_leave_no_bad_file() {
     let mut scfg = send_cfg(code);
     scfg.deadline = Duration::from_millis(300);
 
-    // Hand-write the manifest stage: simplest is to let the normal path run,
-    // then assert the outcome is either success (chunk was fine) or a clean
-    // error with no renamed final file.
     let result = transfer::send_to(addr, fx.sources(), scfg, Progress::new(1, 1)).await;
     let _ = recv.await;
 
-    if result.is_err() {
-        // Nothing may be presented as a completed file.
-        let final_path = fx.dst.path().join("big.bin");
+    let final_path = fx.dst.path().join("big.bin");
+    if final_path.exists() {
+        // A final file may exist, but only if it is byte-perfect.
+        let bytes = std::fs::read(&final_path).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            hex::encode(Sha256::digest(&payload)),
+            "a failed transfer left a final file with wrong content"
+        );
+    } else {
+        // No final file is also fine — that is the resumable state.
         assert!(
-            !final_path.exists(),
-            "a failed transfer left a file that looks complete"
+            result.is_err(),
+            "sender reported success but no file was written"
         );
     }
 }
