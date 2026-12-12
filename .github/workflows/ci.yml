@@ -157,18 +157,23 @@ jobs:
 
       # Split deliberately: `cargo run` was dying with no output at all, which
       # made it impossible to tell a failed build from a failed generator.
-      - name: Build uniffi-bindgen
-        run: cargo build -p mwri_drop_ffi --bin uniffi-bindgen
+      - name: Build uniffi-bindgen and the host cdylib
+        run: |
+          cargo build -p mwri_drop_ffi --bin uniffi-bindgen
+          # Library mode reads the component metadata out of the compiled
+          # artifact. Point it at the HOST cdylib: the Android .so produced no
+          # bindings and exited 0, which is the worst possible failure mode.
+          cargo build -p mwri_drop_ffi --lib
 
       - name: Generate Kotlin bindings from the Rust core
         run: |
           set -euo pipefail
-          # uniffi-bindgen does not create its output directory, and writing
-          # into a missing directory produced no output at all - which looked
-          # like success until Kotlin reported every core symbol as ERROR CLASS.
           mkdir -p android/app/src/main/java
+          # Explicit crate name: without it the CLI has to infer a workspace
+          # from cargo metadata, which is the other place it silently bailed.
           ./target/debug/uniffi-bindgen generate \
-            --library target/aarch64-linux-android/release/libmwri_drop_ffi.so \
+            --library target/debug/libmwri_drop_ffi.so \
+            --crate-name mwri_drop_ffi \
             --language kotlin \
             --out-dir android/app/src/main/java
           echo "--- generated ---"

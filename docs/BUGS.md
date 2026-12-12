@@ -295,25 +295,31 @@ visible after the step was changed to print what it produced.
 `.kt` file appeared under `uniffi/`, so a silent no-op can never masquerade as
 a successful generation again.
 
-**Still open.** With the assertion in place the step now fails honestly, and
-the symptom changed: `cargo run -p mwri_drop_ffi --bin uniffi-bindgen` ends
-with no output at all, right after `Compiled N packages` (run `77ec1ba`). Locally
-the same binary exits with `error running cargo metadata`. Both point at the
-UniFFI CLI's own startup rather than at our code.
+**Still open.** With the assertion in place the step fails honestly, and the
+symptom sharpened twice:
 
-The step is now split into "build the binary" and "run the binary" so the next
-run says which half fails. Candidate fixes, in order of likelihood, for
-whoever picks this up:
+* run `77ec1ba` — `cargo run ... uniffi-bindgen` ended with no output at all,
+  right after `Compiled N packages`;
+* run `7d3b1f7`, with the step split — `cargo build ... --bin uniffi-bindgen`
+  **succeeds**, and then `./target/debug/uniffi-bindgen generate --library
+  <android.so> --language kotlin --out-dir ...` **exits 0 and writes no
+  files**. No error, no warning, nothing. Locally the same binary exits with
+  `error running cargo metadata`.
 
-1. generate against the host-built cdylib (`cargo build -p mwri_drop_ffi`,
-   then point `--library` at `libmwri_drop_ffi.so`, not the Android one);
-2. pass an explicit `--crate-name mwri_drop_ffi` so the CLI never needs to
-   resolve a workspace;
-3. generate the Kotlin once and check it in, removing the toolchain from the
-   critical path entirely.
+A tool that fails silently is the worst kind, which is why the step now asserts
+on its own output.
 
-This is the only unfinished piece of the Android port; the Rust side of it is
-built and tested.
+**Applied next (unconfirmed).** Two changes aimed at the two known silent-exit
+paths: generate against the **host** cdylib rather than the aarch64 one, and
+pass `--crate-name mwri_drop_ffi` explicitly so the CLI never has to infer a
+workspace from `cargo metadata`.
+
+If that does not settle it, the remaining option is to generate the Kotlin once
+and check it in, taking the toolchain out of the critical path entirely — which
+is defensible for a generated file that changes only when the FFI surface does.
+
+This is the only unfinished piece of the Android port; the Rust half of it is
+built and tested, and the ABIs build in CI.
 
 **Lesson recorded.** The first CI failure was a *task ordering* problem
 (aapt before Kotlin), so it hid the compile error entirely. CI now surfaces
