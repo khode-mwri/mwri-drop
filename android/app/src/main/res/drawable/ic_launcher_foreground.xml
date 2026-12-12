@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two arrows: a file leaving one device and arriving at another. Drawn as a
+     vector so there is exactly one icon asset at every density. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- upward (send) arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,30 L38,50 L46,50 L46,30 L38,30 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,22 L54,36 L30,36 Z" />
+
+    <!-- downward (receive) arrow -->
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M62,58 L62,78 L70,78 L70,58 L62,58 Z" />
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M66,86 L54,72 L78,72 Z" />
+
+    <!-- baseline: the network the transfer rides on -->
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M30,54 L78,54 L78,58 L30,58 Z" />
+</vector>

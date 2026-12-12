@@ -178,15 +178,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # audit-check publishes its findings as a check run; without this the
-      # action fails with "Resource not accessible by integration".
       checks: write
       issues: write
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        # RUSTSEC-2026-0620 is ignored here for the same documented reason as in
+        # deny.toml: it only affects curve25519-dalek's AVX-512 backend, which
+        # this workspace never compiles. Keeping the ignore list in two places
+        # is deliberate - both gates must state it, and neither may hide it.
+        run: cargo audit --ignore RUSTSEC-2026-0620
 
   deny:
     name: cargo deny
