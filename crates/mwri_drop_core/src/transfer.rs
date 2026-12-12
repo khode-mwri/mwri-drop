@@ -395,6 +395,11 @@ pub struct SendConfig {
     /// been acknowledged. `None` in every real run. Used by the resume tests to
     /// kill a transfer at a deterministic point.
     pub interrupt_after_bytes: Option<u64>,
+    /// Test/fault-injection hook: corrupt this chunk index the first time it is
+    /// sent, leaving the advertised digest intact. The receiver must notice,
+    /// ask for that chunk again, and the transfer must still end byte-perfect.
+    /// `None` in every real run.
+    pub corrupt_chunk_once: Option<u32>,
 }
 
 impl SendConfig {
@@ -405,6 +410,7 @@ impl SendConfig {
             deadline: Duration::from_secs(60),
             device_name: hostname(),
             interrupt_after_bytes: None,
+            corrupt_chunk_once: None,
         }
     }
 }
@@ -670,10 +676,11 @@ pub async fn send_to(
         let counter = Arc::clone(&sent_counter);
         let deadline = cfg.deadline;
         let interrupt = cfg.interrupt_after_bytes;
+        let corrupt = cfg.corrupt_chunk_once;
         handles.push(tokio::spawn(async move {
             sender_stream(
                 stream_id, nstreams, data_addr, token, work, files, deadline, progress, counter,
-                interrupt,
+                interrupt, corrupt,
             )
             .await
         }));
@@ -750,6 +757,7 @@ async fn sender_stream(
     progress: Arc<Progress>,
     sent_counter: Arc<AtomicU64>,
     interrupt_after_bytes: Option<u64>,
+    corrupt_chunk_once: Option<u32>,
 ) -> Result<u64> {
     let mut sock = TcpStream::connect(addr).await.map_err(Error::Io)?;
     tune_tcp(&sock);
@@ -804,8 +812,21 @@ async fn sender_stream(
         let digest = Digest::of(&buf);
 
         let mut attempt = 0u32;
+        // Fault injection: corrupt this chunk's *bytes* on the first attempt
+        // while leaving its advertised digest honest, so the receiver must
+        // catch it and ask for the chunk again.
+        let mut corrupted_already = false;
         loop {
-            let payload = chunk_payload(fi, ci, &digest, &buf);
+            let payload = if !corrupted_already && corrupt_chunk_once == Some(ci) {
+                corrupted_already = true;
+                let mut c = buf.clone();
+                if let Some(b) = c.first_mut() {
+                    *b ^= 0xFF;
+                }
+                chunk_payload(fi, ci, &digest, &c)
+            } else {
+                chunk_payload(fi, ci, &digest, &buf)
+            };
             let frame = Frame::new(FrameType::ChunkData, payload)?;
             frame::write_frame(&mut sock, &frame, deadline).await?;
 

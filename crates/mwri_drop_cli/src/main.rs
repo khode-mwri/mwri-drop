@@ -351,6 +351,7 @@ async fn run_send(args: SendArgs) -> Result<(), Error> {
         deadline: Duration::from_secs(60),
         device_name: device_name(),
         interrupt_after_bytes: None,
+        corrupt_chunk_once: None,
     };
 
     let progress = Progress::new(total, files.len() as u64);

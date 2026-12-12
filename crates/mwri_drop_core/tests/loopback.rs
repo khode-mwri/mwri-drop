@@ -136,6 +136,7 @@ async fn run_transfer(
         deadline: Duration::from_secs(30),
         device_name: "sender-test".into(),
         interrupt_after_bytes: interrupt,
+        corrupt_chunk_once: None,
     };
     let sprogress = Progress::new(total, files.len() as u64);
     let send_res = transfer::send_to(addr, files, scfg, sprogress).await;
@@ -279,6 +280,7 @@ async fn wrong_pairing_code_is_rejected_and_nothing_is_written() {
         deadline: Duration::from_secs(10),
         device_name: "s".into(),
         interrupt_after_bytes: None,
+        corrupt_chunk_once: None,
     };
     let send = transfer::send_to(addr, files, scfg, Progress::new(1, 1)).await;
 
@@ -319,6 +321,7 @@ async fn declined_transfer_writes_nothing() {
         deadline: Duration::from_secs(10),
         device_name: "s".into(),
         interrupt_after_bytes: None,
+        corrupt_chunk_once: None,
     };
     let send = transfer::send_to(addr, files, scfg, Progress::new(1, 1)).await;
 
