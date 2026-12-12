@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">mwri-drop</string>
+
+    <string name="tab_receive">Receive</string>
+    <string name="tab_send">Send</string>
+
+    <string name="receive_idle">Waiting for a sender on this network</string>
+    <string name="receive_code_label">Pairing code</string>
+    <string name="receive_address_label">Address</string>
+    <string name="receive_start">Start receiving</string>
+    <string name="receive_stop">Stop</string>
+
+    <string name="send_pick">Choose files to send</string>
+    <string name="send_address_hint">Receiver address (ip:port)</string>
+    <string name="send_code_hint">Pairing code</string>
+    <string name="send_start">Send</string>
+    <string name="send_discover">Find receiver</string>
+
+    <string name="notif_channel_name">Transfers</string>
+    <string name="notif_channel_desc">Progress of an active file transfer</string>
+    <string name="notif_title">Transferring</string>
+    <string name="notif_preparing">Preparing…</string>
+
+    <string name="rename_notice">Some names were changed to be valid on this device; see the log.</string>
+</resources>

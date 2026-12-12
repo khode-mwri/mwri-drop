@@ -181,21 +181,23 @@ pub fn sanitize_component(name: &str, os: HostOs) -> Sanitized {
     }
 
     if os == HostOs::Windows {
-        // Trailing dots and spaces are dropped by the Win32 layer, which
-        // silently changes the name or makes the create call fail.
-        let trimmed = out.trim_end_matches([' ', '.']);
-        if trimmed.len() != out.len() {
-            reasons.push(RenameReason::TrailingDotOrSpace);
-            out = trimmed.to_string();
-        }
+        windows_cleanup(&mut out, &mut reasons);
+    }
 
-        if let Some(reserved) = is_windows_reserved(&out) {
-            reasons.push(RenameReason::ReservedDeviceName {
-                name: reserved.to_string(),
-            });
-            // Prefixing keeps the original text recognizable in the log and
-            // produces a legal name: "CON.txt" -> "_CON.txt".
-            out.insert(0, REPLACEMENT);
+    // Truncation comes last for length, but the Windows rules must run *again*
+    // afterwards: cutting a long name can leave a trailing dot, and in
+    // principle can leave a stem that is a device name. A property test found
+    // exactly that (a 300-byte name truncated to a trailing '.').
+    if out.len() > MAX_COMPONENT_BYTES {
+        let original_len = out.len();
+        out = truncate_preserving_extension(&out, MAX_COMPONENT_BYTES);
+        reasons.push(RenameReason::TooLong {
+            from: original_len,
+            to: out.len(),
+        });
+
+        if os == HostOs::Windows {
+            windows_cleanup(&mut out, &mut reasons);
         }
     }
 
@@ -204,20 +206,33 @@ pub fn sanitize_component(name: &str, os: HostOs) -> Sanitized {
         out.push(REPLACEMENT);
     }
 
-    // Longest-first truncation that preserves the extension.
+    // Final guard so the post-truncation cleanup above can never exceed the cap.
     if out.len() > MAX_COMPONENT_BYTES {
-        let original_len = out.len();
-        out = truncate_preserving_extension(&out, MAX_COMPONENT_BYTES);
-        reasons.push(RenameReason::TooLong {
-            from: original_len,
-            to: out.len(),
-        });
+        out = truncate_on_boundary(&out, MAX_COMPONENT_BYTES);
     }
 
     Sanitized {
         original,
         result: out,
         reasons,
+    }
+}
+
+/// Windows drops trailing dots and spaces silently, and reserves device names
+/// with or without an extension. Both must be applied whenever the name
+/// changes, including after truncation.
+fn windows_cleanup(s: &mut String, reasons: &mut Vec<RenameReason>) {
+    let trimmed = s.trim_end_matches([' ', '.']);
+    if trimmed.len() != s.len() {
+        reasons.push(RenameReason::TrailingDotOrSpace);
+        *s = trimmed.to_string();
+    }
+
+    if let Some(reserved) = is_windows_reserved(s) {
+        reasons.push(RenameReason::ReservedDeviceName {
+            name: reserved.to_string(),
+        });
+        s.insert(0, REPLACEMENT);
     }
 }
 
@@ -601,6 +616,26 @@ mod tests {
         let s = sanitize_component("تست-فایل-۱۲۳.txt", HostOs::Windows);
         assert_eq!(s.result, "تست-فایل-۱۲۳.txt");
         assert!(s.reasons.is_empty());
+    }
+
+    #[test]
+    fn truncated_name_never_ends_with_dot_or_space() {
+        // Regression: found by proptest. A long name whose truncation lands on
+        // a '.' used to produce a name Windows would silently alter.
+        for name in [
+            format!("{}.", "a".repeat(300)),
+            format!("{}. .", "b".repeat(260)),
+            format!("{} ", "c".repeat(400)),
+        ] {
+            let s = sanitize_component(&name, HostOs::Windows);
+            assert!(
+                !s.result.ends_with('.'),
+                "result ends with a dot: {:?}",
+                s.result
+            );
+            assert!(!s.result.ends_with(' '), "result ends with a space");
+            assert!(s.result.len() <= MAX_COMPONENT_BYTES);
+        }
     }
 
     #[test]

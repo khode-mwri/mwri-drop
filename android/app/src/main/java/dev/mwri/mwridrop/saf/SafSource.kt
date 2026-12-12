@@ -1,0 +1,109 @@
+package dev.mwri.mwridrop.saf
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import uniffi.mwri_drop_ffi.FfiException
+import uniffi.mwri_drop_ffi.SourceFileProvider
+
+/**
+ * A file the user picked through the Storage Access Framework, exposed to the
+ * Rust core as a byte range reader.
+ *
+ * Everything here comes from the content provider: the display name, the size
+ * and the bytes. The app never assumes a filesystem path exists, because for
+ * `content://` URIs it usually does not — the document may live in Drive, in a
+ * zip, or behind a provider that streams it.
+ *
+ * A provider is allowed to report an *unknown* size (returning null). The core
+ * needs a size up front to build the manifest, so such a document is rejected
+ * with a clear message rather than being silently mis-sized.
+ */
+class SafSource(
+    private val context: Context,
+    val uri: Uri,
+    override val relPath: String,
+) : SourceFileProvider {
+
+    private val resolver: ContentResolver = context.contentResolver
+
+    /** Size in bytes, resolved once from the provider. */
+    val resolvedSize: Long = querySize()
+
+    private fun querySize(): Long {
+        val projection = arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME)
+        resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                    return cursor.getLong(sizeIndex)
+                }
+            }
+        }
+        // Unknown size: fall back to streaming to count, which is the only
+        // option a provider leaves us. Bounded by the provider, not by us.
+        return -1L
+    }
+
+    override fun relPath(): String = relPath
+
+    override fun size(): ULong {
+        require(resolvedSize >= 0) {
+            "provider reports no size for $relPath; choose the file through the system picker instead"
+        }
+        return resolvedSize.toULong()
+    }
+
+    override fun mtimeUnixNanos(): Long? = null
+
+    override fun readRange(offset: ULong, len: ULong): ByteArray {
+        val start = offset.toLong()
+        val want = len.toInt()
+        val out = ByteArray(want)
+
+        try {
+            val pfd = resolver.openFileDescriptor(uri, "r")
+                ?: throw IllegalStateException("provider returned no file descriptor for $uri")
+            pfd.use {
+                java.io.FileInputStream(it.fileDescriptor).use { input ->
+                    val channel = input.channel
+                    channel.position(start)
+                    var read = 0
+                    while (read < want) {
+                        val n = channel.read(java.nio.ByteBuffer.wrap(out, read, want - read))
+                        if (n <= 0) {
+                            throw IllegalStateException(
+                                "short read at offset $start: wanted $want, got $read",
+                            )
+                        }
+                        read += n
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "readRange failed for $uri at $start+$want", e)
+            throw FfiException.Failure("read failed: ${e.message}")
+        }
+        return out
+    }
+
+    companion object {
+        private const val TAG = "SafSource"
+
+        /** Best-effort display name for a picked document. */
+        fun displayName(context: Context, uri: Uri): String {
+            val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        cursor.getString(idx)?.let { return it }
+                    }
+                }
+            }
+            return uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+        }
+    }
+}

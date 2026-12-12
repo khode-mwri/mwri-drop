@@ -26,7 +26,11 @@ fn sha256_of_dir(root: &Path) -> std::collections::BTreeMap<String, String> {
             if md.is_dir() {
                 stack.push(p);
             } else if md.is_file() {
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let bytes = std::fs::read(&p).unwrap();
                 out.insert(rel, hex::encode(Sha256::digest(&bytes)));
             }
@@ -122,7 +126,10 @@ async fn stalled_peer_is_dropped_not_awaited_forever() {
         started.elapsed()
     );
     assert!(
-        matches!(err, Error::Timeout(_) | Error::Io(_) | Error::ConnectionClosed { .. }),
+        matches!(
+            err,
+            Error::Timeout(_) | Error::Io(_) | Error::ConnectionClosed { .. }
+        ),
         "unexpected error for a stalled peer: {err}"
     );
 }
@@ -154,7 +161,10 @@ async fn abrupt_close_during_handshake_is_clean() {
     .expect_err("a closed connection must not report success");
 
     // Whatever it is, it must be an error we can classify, not a panic or a hang.
-    assert!(!err.is_resumable() || err.is_resumable(), "error must be classifiable");
+    assert!(
+        !err.is_resumable() || err.is_resumable(),
+        "error must be classifiable"
+    );
 }
 
 // ------------------------------------------------------- corrupted chunk
@@ -261,7 +271,10 @@ async fn unauthenticated_peer_writes_nothing() {
     let _ = recv.await;
 
     assert!(matches!(err, Error::PairingRejected) || err.to_string().contains("pair"));
-    let entries: Vec<_> = std::fs::read_dir(fx.dst.path()).unwrap().flatten().collect();
+    let entries: Vec<_> = std::fs::read_dir(fx.dst.path())
+        .unwrap()
+        .flatten()
+        .collect();
     assert!(
         entries.is_empty(),
         "unauthenticated sender created {:?}",

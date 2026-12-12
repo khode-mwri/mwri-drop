@@ -128,15 +128,59 @@ pub struct ErrorMsg {
 
 // --------------------------------------------------------------- sources
 
+/// Reads source bytes at an absolute offset.
+///
+/// The Android app reads files through the Storage Access Framework, where a
+/// file is a `content://` URI handled by a provider — there is no filesystem
+/// path to open. Rather than special-case Android in the engine, every source
+/// is a `FileReader`: the desktop implementation opens a file, the Android one
+/// asks its content provider.
+pub trait FileReader: Send + Sync + std::fmt::Debug {
+    fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>>;
+}
+
+/// The ordinary desktop implementation: a file on disk.
+#[derive(Debug)]
+pub struct PathReader {
+    path: PathBuf,
+}
+
+impl PathReader {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl FileReader for PathReader {
+    fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&self.path).map_err(|e| Error::IoAt {
+            path: self.path.clone(),
+            source: e,
+        })?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| Error::IoAt {
+            path: self.path.clone(),
+            source: e,
+        })?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact(&mut buf).map_err(|e| Error::IoAt {
+            path: self.path.clone(),
+            source: e,
+        })?;
+        Ok(buf)
+    }
+}
+
 /// A file that will be sent, with everything the receiver needs to recreate it.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     pub rel_path: String,
-    pub abs_path: PathBuf,
+    pub abs_path: Option<PathBuf>,
     pub size: u64,
     pub mtime_unix_nanos: Option<i64>,
     pub mode: Option<u32>,
     pub digest: Digest,
+    pub reader: Arc<dyn FileReader>,
 }
 
 impl SourceFile {
@@ -317,11 +361,12 @@ fn push_file(abs: &Path, rel: String, out: &mut Vec<SourceFile>) -> Result<()> {
     let digest = crate::hash::hash_file(abs)?;
     out.push(SourceFile {
         rel_path: rel,
-        abs_path: abs.to_path_buf(),
+        abs_path: Some(abs.to_path_buf()),
         size: md.len(),
         mtime_unix_nanos: mtime_nanos(&md),
         mode: mode_bits(&md),
         digest,
+        reader: Arc::new(PathReader::new(abs.to_path_buf())),
     });
     Ok(())
 }
@@ -769,7 +814,6 @@ async fn sender_stream(
     sock.write_all(&hello).await.map_err(Error::Io)?;
 
     let mut sent = 0u64;
-    let mut handles: HashMap<u32, tokio::fs::File> = HashMap::new();
 
     for (n, &(fi, ci)) in work.iter().enumerate() {
         if n % nstreams != stream_id {
@@ -781,33 +825,13 @@ async fn sender_stream(
             .range(ci as u64)
             .ok_or_else(|| Error::Protocol("chunk index out of range".into()))?;
 
-        // Read the chunk.
-        let fh = match handles.get_mut(&fi) {
-            Some(h) => h,
-            None => {
-                let h = tokio::fs::File::open(&file.abs_path)
-                    .await
-                    .map_err(|e| Error::IoAt {
-                        path: file.abs_path.clone(),
-                        source: e,
-                    })?;
-                handles.insert(fi, h);
-                handles.get_mut(&fi).expect("just inserted")
-            }
-        };
-        use tokio::io::{AsyncSeekExt, SeekFrom};
-        fh.seek(SeekFrom::Start(range.start))
+        // Read the chunk through the source abstraction, off the reactor
+        // thread: a file read (or an Android content provider call) blocks.
+        let reader = Arc::clone(&file.reader);
+        let (offset, len) = (range.start, range.end - range.start);
+        let buf = tokio::task::spawn_blocking(move || reader.read_at(offset, len))
             .await
-            .map_err(|e| Error::IoAt {
-                path: file.abs_path.clone(),
-                source: e,
-            })?;
-        let len = (range.end - range.start) as usize;
-        let mut buf = vec![0u8; len];
-        fh.read_exact(&mut buf).await.map_err(|e| Error::IoAt {
-            path: file.abs_path.clone(),
-            source: e,
-        })?;
+            .map_err(|e| Error::Other(format!("read task failed: {e}")))??;
 
         let digest = Digest::of(&buf);
 
@@ -837,9 +861,9 @@ async fn sender_stream(
             let status = ack[8];
             match status {
                 0 => {
-                    sent += len as u64;
-                    progress.add_bytes(len as u64);
-                    let total = sent_counter.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                    sent += len;
+                    progress.add_bytes(len);
+                    let total = sent_counter.fetch_add(len, Ordering::Relaxed) + len;
                     if let Some(limit) = interrupt_after_bytes {
                         if total >= limit {
                             return Err(Error::Other(

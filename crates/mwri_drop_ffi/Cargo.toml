@@ -10,12 +10,17 @@ description = "UniFFI bindings exposing the mwri-drop core to the Android app."
 name = "mwri_drop_ffi"
 crate-type = ["cdylib", "staticlib", "lib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
 [dependencies]
 mwri_drop_core = { path = "../mwri_drop_core" }
 uniffi = { version = "0.28", features = ["cli"] }
 tokio.workspace = true
 serde.workspace = true
 tracing.workspace = true
+thiserror.workspace = true
 
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }

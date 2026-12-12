@@ -900,6 +900,7 @@ version = "0.1.0"
 dependencies = [
  "mwri_drop_core",
  "serde",
+ "thiserror",
  "tokio",
  "tracing",
  "uniffi",

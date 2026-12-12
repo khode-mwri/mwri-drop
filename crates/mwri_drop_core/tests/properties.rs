@@ -11,7 +11,8 @@ use mwri_drop_core::chunk::ChunkPlan;
 use mwri_drop_core::hash::Digest;
 use mwri_drop_core::manifest::{FileEntry, Manifest};
 use mwri_drop_core::pathsafe::{
-    collision_key, sanitize_component, validate_relative, HostOs, NameAllocator, MAX_COMPONENT_BYTES,
+    collision_key, sanitize_component, validate_relative, HostOs, NameAllocator,
+    MAX_COMPONENT_BYTES,
 };
 
 const OSES: [HostOs; 4] = [

@@ -101,21 +101,27 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
       - run: cargo install cargo-ndk --locked
       - run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p mwri_drop_ffi
+      - name: Generate Kotlin bindings
+        run: |
+          cargo run -p mwri_drop_ffi --bin uniffi-bindgen -- generate \
+            --library target/aarch64-linux-android/release/libmwri_drop_ffi.so \
+            --language kotlin \
+            --out-dir android/app/src/main/java
+      - uses: gradle/actions/setup-gradle@v4
       - name: Release build
         working-directory: android
         run: |
-          chmod +x gradlew
           if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
             echo "Building signed AAB"
             echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > /tmp/keystore.jks
-            ./gradlew --no-daemon bundleRelease assembleRelease \
+            gradle --no-daemon bundleRelease assembleRelease \
               -Pandroid.injected.signing.store.file=/tmp/keystore.jks \
               -Pandroid.injected.signing.store.password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
               -Pandroid.injected.signing.key.alias="${{ secrets.ANDROID_KEY_ALIAS }}" \
               -Pandroid.injected.signing.key.password="${{ secrets.ANDROID_KEY_PASSWORD }}"
           else
             echo "No keystore secret: producing a debug-signed APK, and saying so"
-            ./gradlew --no-daemon assembleDebug
+            gradle --no-daemon assembleDebug
           fi
       - uses: actions/upload-artifact@v4
         with:

@@ -154,20 +154,22 @@ anything you would not put on a shared network.
 
 ## Benchmarks
 
-Loopback numbers are sanity checks only — they measure this machine, not
-Wi-Fi. Real per-platform-pair numbers require two physical devices and are
-produced by `bench/run_wifi.sh`, which prints a table you can paste back.
+Loopback numbers are **sanity checks only** — they measure this machine, not
+Wi-Fi. Measured on Windows 11 x64, Intel i5-11400H, 256 MiB incompressible
+payload, release build:
 
-| Scenario | Transport | Streams | Throughput | Notes |
-| --- | --- | --- | --- | --- |
-| loopback, Windows x64 | TCP | 1 | _not yet measured_ | |
-| loopback, Windows x64 | TCP | 4 | _not yet measured_ | |
-| loopback, Windows x64 | QUIC | — | _not yet measured_ | |
+| Scenario | Transport | Streams | Throughput | Integrity |
+| --- | --- | ---: | ---: | --- |
+| loopback, Windows x64 | TCP | 1 | 211.6 MB/s | SHA-256 match |
+| loopback, Windows x64 | TCP | 4 | 199.1 MB/s | SHA-256 match |
+| loopback, Windows x64 | TCP | 8 | 165.5 MB/s | SHA-256 match |
 | real Wi-Fi | — | — | _needs two devices_ | see `docs/MANUAL_TEST.md` |
 
-Default stream counts are chosen from measurements, separately for desktop and
-Android. Until those measurements exist, the default is 4 everywhere and the
-README says so rather than pretending otherwise.
+On loopback more streams is *slower*: the bottleneck is CPU and lock contention
+rather than the link. Real Wi-Fi has the opposite profile, which is why the
+protocol supports N streams — but the default of 4 is justified by the Wi-Fi
+measurement in [`docs/MANUAL_TEST.md`](docs/MANUAL_TEST.md) §9, not by these
+numbers. Full detail in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Known limitations
 
