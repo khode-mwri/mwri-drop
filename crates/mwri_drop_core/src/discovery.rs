@@ -61,13 +61,16 @@ pub fn advertise(port: u16, device_name: &str) -> Result<Advertiser> {
     let instance = format!(
         "{}-{}",
         sanitize_instance(device_name),
-        &hex::encode(rand::random::<[u8; 3]>())
+        hex::encode(rand::random::<[u8; 3]>())
     );
 
     let mut props: HashMap<String, String> = HashMap::new();
     props.insert("platform".into(), crate::platform_tag().into());
     props.insert("version".into(), crate::VERSION.into());
-    props.insert("proto".into(), format!("{}.{}", crate::PROTO_MAJOR, crate::PROTO_MINOR));
+    props.insert(
+        "proto".into(),
+        format!("{}.{}", crate::PROTO_MAJOR, crate::PROTO_MINOR),
+    );
 
     let info = ServiceInfo::new(
         SERVICE_TYPE,
@@ -149,7 +152,10 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
                             .unwrap_or("?")
                             .to_string(),
                     };
-                    if !found.iter().any(|p| p.addr == peer.addr && p.name == peer.name) {
+                    if !found
+                        .iter()
+                        .any(|p| p.addr == peer.addr && p.name == peer.name)
+                    {
                         found.push(peer);
                     }
                 }

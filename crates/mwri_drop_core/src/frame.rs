@@ -67,9 +67,9 @@ impl FrameType {
     /// Per-type payload ceiling, always `<= MAX_PAYLOAD`.
     pub const fn max_payload(self) -> u64 {
         match self {
-            // A chunk is CHUNK_SIZE plus nothing else; the checksum travels
-            // in the payload prologue and is accounted for separately.
-            FrameType::ChunkData => CHUNK_SIZE + 32,
+            // A chunk is CHUNK_SIZE bytes plus the 40-byte prologue
+            // (u32 file index + u32 chunk index + 32-byte BLAKE3 digest).
+            FrameType::ChunkData => CHUNK_SIZE + 40,
             FrameType::Manifest => MAX_PAYLOAD,
             _ => 64 * 1024,
         }
@@ -151,18 +151,16 @@ impl Frame {
                 max: frame_type.max_payload(),
             });
         }
-        Ok(Self { frame_type, payload })
+        Ok(Self {
+            frame_type,
+            payload,
+        })
     }
 
     /// Serialize into a self-contained byte vector (header + payload).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
-        let hdr = encode_header(
-            PROTO_MAJOR,
-            self.frame_type,
-            0,
-            self.payload.len() as u32,
-        );
+        let hdr = encode_header(PROTO_MAJOR, self.frame_type, 0, self.payload.len() as u32);
         out.extend_from_slice(&hdr);
         out.extend_from_slice(&self.payload);
         Ok(out)
@@ -409,7 +407,9 @@ mod tests {
     async fn async_roundtrip() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let f = Frame::new(FrameType::Manifest, b"hello".to_vec()).unwrap();
-        write_frame(&mut a, &f, Duration::from_secs(5)).await.unwrap();
+        write_frame(&mut a, &f, Duration::from_secs(5))
+            .await
+            .unwrap();
         let got = read_frame(&mut b, Duration::from_secs(5)).await.unwrap();
         assert_eq!(got, f);
     }
@@ -417,7 +417,9 @@ mod tests {
     #[tokio::test]
     async fn stalled_peer_times_out() {
         let (_a, mut b) = tokio::io::duplex(64);
-        let err = read_frame(&mut b, Duration::from_millis(50)).await.unwrap_err();
+        let err = read_frame(&mut b, Duration::from_millis(50))
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Timeout(_)));
     }
 
@@ -425,8 +427,12 @@ mod tests {
     async fn future_major_version_rejected() {
         let (mut a, mut b) = tokio::io::duplex(64);
         let h = encode_header(99, FrameType::Hello, 0, 0);
-        tokio::io::AsyncWriteExt::write_all(&mut a, &h).await.unwrap();
-        let err = read_frame(&mut b, Duration::from_secs(5)).await.unwrap_err();
+        tokio::io::AsyncWriteExt::write_all(&mut a, &h)
+            .await
+            .unwrap();
+        let err = read_frame(&mut b, Duration::from_secs(5))
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::UnsupportedVersion { peer: 99, .. }));
     }
 }

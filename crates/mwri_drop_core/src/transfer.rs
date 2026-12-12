@@ -293,7 +293,13 @@ fn walk_dir(
 fn push_file_with_base(path: &Path, base: &Path, out: &mut Vec<SourceFile>) -> Result<()> {
     let rel = path
         .strip_prefix(base)
-        .map_err(|_| Error::Other(format!("{} is not under {}", path.display(), base.display())))?
+        .map_err(|_| {
+            Error::Other(format!(
+                "{} is not under {}",
+                path.display(),
+                base.display()
+            ))
+        })?
         .to_string_lossy()
         .replace('\\', "/");
     push_file(path, rel, out)
@@ -539,7 +545,12 @@ fn parse_chunk_payload(payload: &[u8]) -> Result<(u32, u32, Digest, &[u8])> {
     let chunk_idx = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let mut d = [0u8; 32];
     d.copy_from_slice(&payload[8..40]);
-    Ok((file_idx, chunk_idx, Digest(d), &payload[CHUNK_FRAME_OVERHEAD..]))
+    Ok((
+        file_idx,
+        chunk_idx,
+        Digest(d),
+        &payload[CHUNK_FRAME_OVERHEAD..],
+    ))
 }
 
 // ---------------------------------------------------------------- sender
@@ -636,7 +647,11 @@ pub async fn send_to(
             }
         }
     }
-    info!(chunks = work.len(), streams = mack.streams, "starting chunk transfer");
+    info!(
+        chunks = work.len(),
+        streams = mack.streams,
+        "starting chunk transfer"
+    );
 
     // ---- data connections ----
     let data_addr = SocketAddr::new(addr.ip(), mack.data_port);
@@ -657,15 +672,7 @@ pub async fn send_to(
         let interrupt = cfg.interrupt_after_bytes;
         handles.push(tokio::spawn(async move {
             sender_stream(
-                stream_id,
-                nstreams,
-                data_addr,
-                token,
-                work,
-                files,
-                deadline,
-                progress,
-                counter,
+                stream_id, nstreams, data_addr, token, work, files, deadline, progress, counter,
                 interrupt,
             )
             .await
@@ -706,8 +713,16 @@ pub async fn send_to(
         progress.file_finished();
     }
 
-    send_json(&mut control, FrameType::TransferComplete, &CompleteMsg { ok: true, detail: None }, cfg.deadline)
-        .await?;
+    send_json(
+        &mut control,
+        FrameType::TransferComplete,
+        &CompleteMsg {
+            ok: true,
+            detail: None,
+        },
+        cfg.deadline,
+    )
+    .await?;
     let _ = frame::read_frame(&mut control, cfg.deadline).await;
 
     Ok(SendReport {
@@ -736,9 +751,7 @@ async fn sender_stream(
     sent_counter: Arc<AtomicU64>,
     interrupt_after_bytes: Option<u64>,
 ) -> Result<u64> {
-    let mut sock = TcpStream::connect(addr)
-        .await
-        .map_err(Error::Io)?;
+    let mut sock = TcpStream::connect(addr).await.map_err(Error::Io)?;
     tune_tcp(&sock);
 
     // Identify this stream to the receiver.
@@ -913,6 +926,9 @@ pub async fn receive_on(
         return Err(Error::Cancelled);
     }
 
+    // Only now, with consent given, may anything touch the destination.
+    prepare_destination(&plan, &cfg.out_dir)?;
+
     // Bind the data listener on the same address family the peer reached us on.
     let bind_ip: IpAddr = match control.local_addr() {
         Ok(a) if a.ip().is_unspecified() => peer.ip(),
@@ -961,7 +977,6 @@ pub async fn receive_on(
 
         let state = Arc::clone(&state);
         let write_tx = write_tx.clone();
-        let token = token;
         let deadline = cfg.deadline;
         let progress = Arc::clone(&progress);
         data_tasks.push(tokio::spawn(async move {
@@ -987,12 +1002,8 @@ pub async fn receive_on(
                 if f.payload.len() != 36 {
                     return Err(Error::Protocol("FILE_HASH must be 36 bytes".into()));
                 }
-                let fi = u32::from_be_bytes([
-                    f.payload[0],
-                    f.payload[1],
-                    f.payload[2],
-                    f.payload[3],
-                ]);
+                let fi =
+                    u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
                 let mut want = [0u8; 32];
                 want.copy_from_slice(&f.payload[4..36]);
                 let want = Digest(want);
@@ -1017,7 +1028,10 @@ pub async fn receive_on(
                 send_json(
                     &mut control,
                     FrameType::TransferComplete,
-                    &CompleteMsg { ok: true, detail: None },
+                    &CompleteMsg {
+                        ok: true,
+                        detail: None,
+                    },
                     cfg.deadline,
                 )
                 .await?;
@@ -1108,12 +1122,10 @@ fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan
             let s = pathsafe::sanitize_component(c, cfg.host_os);
             dir_path.push(&s.result);
         }
-        std::fs::create_dir_all(&dir_path).map_err(|e| Error::IoAt {
-            path: dir_path.clone(),
-            source: e,
-        })?;
-
-        let original_name = comps.last().expect("validate_relative guarantees one").clone();
+        let original_name = comps
+            .last()
+            .expect("validate_relative guarantees one")
+            .clone();
         let sanitized = pathsafe::sanitize_component(&original_name, cfg.host_os);
         let (final_name, collision_reasons) = alloc.allocate(&sanitized.result);
 
@@ -1149,6 +1161,10 @@ fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan
             }
         }
 
+        // NOTE: planning is deliberately side-effect free. Nothing is created
+        // on disk until the receiver has accepted the transfer — a declined
+        // transfer must leave the destination untouched.
+
         total = total.saturating_add(mf.size);
         files.push(PlannedFile {
             entry,
@@ -1177,6 +1193,52 @@ fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan
         transfer_id: manifest.transfer_id.clone(),
         files,
     })
+}
+
+/// Create the directories and pre-allocate the partial files for an accepted
+/// transfer.
+///
+/// Pre-allocation is not merely an optimisation: a zero-chunk file (an empty
+/// file) would otherwise never be created, and the end-of-file hash check
+/// would fail on a file that does not exist. It also surfaces "destination is
+/// full" before the transfer rather than in the middle of it.
+fn prepare_destination(plan: &ReceivePlan, out_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(out_dir).map_err(|e| Error::IoAt {
+        path: out_dir.to_path_buf(),
+        source: e,
+    })?;
+
+    for pf in &plan.files {
+        if let Some(parent) = pf.final_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::IoAt {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
+        }
+
+        // Never shrink a partial file that a previous attempt filled with
+        // verified chunks — that is exactly the data we want to keep.
+        let existing_len = std::fs::metadata(&pf.partial_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false) // never discard verified chunks from a previous attempt
+            .write(true)
+            .open(&pf.partial_path)
+            .map_err(|e| Error::IoAt {
+                path: pf.partial_path.clone(),
+                source: e,
+            })?;
+        if existing_len < pf.entry.size {
+            f.set_len(pf.entry.size).map_err(|e| Error::IoAt {
+                path: pf.partial_path.clone(),
+                source: e,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn fs_caps(dir: &Path) -> DestFs {
@@ -1236,6 +1298,7 @@ impl ReceiverState {
 
         let file = tokio::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .read(true)
             .open(&path)
@@ -1411,11 +1474,7 @@ async fn receiver_stream(
 }
 
 /// Verify the whole file, then rename the partial into place atomically.
-async fn finalize_file(
-    state: &Arc<ReceiverState>,
-    fi: u32,
-    want: &Digest,
-) -> Result<ReceivedFile> {
+async fn finalize_file(state: &Arc<ReceiverState>, fi: u32, want: &Digest) -> Result<ReceivedFile> {
     let (partial, final_path, rel_path, renamed_from, rename_reason) = {
         let plan = state.plan.lock().await;
         let pf = &plan.files[fi as usize];

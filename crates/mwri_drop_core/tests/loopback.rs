@@ -14,9 +14,7 @@ use tokio::net::TcpListener;
 
 use mwri_drop_core::handshake::PairingCode;
 use mwri_drop_core::hash::Digest;
-use mwri_drop_core::transfer::{
-    self, Progress, ReceiveConfig, SendConfig, Transport,
-};
+use mwri_drop_core::transfer::{self, Progress, ReceiveConfig, SendConfig, Transport};
 
 /// Compute `<relative path> -> sha256 hex` for every regular file under `root`.
 ///
@@ -82,11 +80,18 @@ impl Harness {
     }
 
     fn sources(&self, follow: bool) -> Vec<transfer::SourceFile> {
+        // Send each top-level entry, exactly like `mwri-drop send *`. Passing
+        // the temp directory itself would (correctly) nest everything under a
+        // `.tmpXXXX` folder named after it.
+        let mut roots: Vec<PathBuf> = std::fs::read_dir(self.src.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        roots.sort();
+
         let mut warns = Vec::new();
-        transfer::collect_sources(&[self.src.path().to_path_buf()], follow, &mut |w| {
-            warns.push(w)
-        })
-        .unwrap()
+        transfer::collect_sources(&roots, follow, &mut |w| warns.push(w)).unwrap()
     }
 }
 
@@ -120,9 +125,10 @@ async fn run_transfer(
         host_os: mwri_drop_core::pathsafe::HostOs::current(),
     };
     let rprogress = Progress::new(total, files.len() as u64);
-    let recv = tokio::spawn(async move {
-        transfer::receive_on(listener, rcfg, rprogress, |_m| true).await
-    });
+    let recv =
+        tokio::spawn(
+            async move { transfer::receive_on(listener, rcfg, rprogress, |_m| true).await },
+        );
 
     let scfg = SendConfig {
         code,
@@ -159,9 +165,17 @@ async fn roundtrip_file_suite() {
     h.write("سلام-فایل-تست.txt", "محتوای فارسی\n".as_bytes());
     h.write("with spaces & symbols !@#.dat", b"symbols");
     h.write("nested/a/b/c/deep.bin", &vec![0xABu8; 5000]);
-    h.write("multi-chunk.bin", &(0..9 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    h.write(
+        "multi-chunk.bin",
+        &(0..9 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
     for i in 0..25 {
-        h.write(&format!("many/small-{i:02}.txt"), format!("file {i}").as_bytes());
+        h.write(
+            &format!("many/small-{i:02}.txt"),
+            format!("file {i}").as_bytes(),
+        );
     }
 
     let (send, recv) = run_transfer(&h, 4, None, true, false).await;
@@ -215,7 +229,7 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
 async fn single_stream_transfer_works() {
     let h = Harness::new();
     h.write("a.bin", &vec![1u8; 1024 * 1024]);
-    h.write("b.bin", &vec![2u8; 100]);
+    h.write("b.bin", &[2u8; 100]);
 
     let (send, _recv) = run_transfer(&h, 1, None, true, false).await;
     assert!(send.is_some());
@@ -225,7 +239,12 @@ async fn single_stream_transfer_works() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eight_streams_work() {
     let h = Harness::new();
-    h.write("big.bin", &(0..12 * 1024 * 1024).map(|i| (i % 97) as u8).collect::<Vec<_>>());
+    h.write(
+        "big.bin",
+        &(0..12 * 1024 * 1024)
+            .map(|i| (i % 97) as u8)
+            .collect::<Vec<_>>(),
+    );
 
     let (send, _) = run_transfer(&h, 8, None, true, false).await;
     assert!(send.is_some());
@@ -251,9 +270,8 @@ async fn wrong_pairing_code_is_rejected_and_nothing_is_written() {
         host_os: mwri_drop_core::pathsafe::HostOs::current(),
     };
     let progress = Progress::new(1, 1);
-    let recv = tokio::spawn(async move {
-        transfer::receive_on(listener, rcfg, progress, |_| true).await
-    });
+    let recv =
+        tokio::spawn(async move { transfer::receive_on(listener, rcfg, progress, |_| true).await });
 
     let scfg = SendConfig {
         code: PairingCode::parse("222222").unwrap(),
@@ -325,7 +343,9 @@ async fn resume_after_interruption_sends_only_missing_chunks() {
     // Some chunks must have landed, and a manifest must exist.
     let partials = walk_files(h.dst.path());
     assert!(
-        partials.iter().any(|p| p.to_string_lossy().ends_with(".mwridrop-partial")),
+        partials
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".mwridrop-partial")),
         "expected a .mwridrop-partial after interruption, got {partials:?}"
     );
     assert!(
@@ -352,7 +372,19 @@ async fn resume_after_interruption_sends_only_missing_chunks() {
         send2.bytes_sent,
         total
     );
-    assert!(recv2.bytes_received >= total - 5 * 1024 * 1024);
+    // Sender and receiver must agree exactly on how much moved in this run.
+    assert_eq!(
+        send2.bytes_sent, recv2.bytes_received,
+        "sender and receiver disagree on bytes moved during the resumed run"
+    );
+    // At least one 4 MiB chunk must have been skipped, because the first
+    // attempt interrupted only after ~5 MiB had been acknowledged.
+    assert!(
+        send2.bytes_sent <= total - 4 * 1024 * 1024,
+        "resume did not skip a chunk: sent {} of {}",
+        send2.bytes_sent,
+        total
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -369,7 +401,10 @@ async fn existing_file_is_not_overwritten() {
     assert_eq!(original, b"ORIGINAL - must survive");
 
     let renamed = h.dst.path().join("collide (1).bin");
-    assert!(renamed.exists(), "expected collide (1).bin to hold the new file");
+    assert!(
+        renamed.exists(),
+        "expected collide (1).bin to hold the new file"
+    );
     assert_eq!(std::fs::read(&renamed).unwrap(), b"new contents");
 }
 

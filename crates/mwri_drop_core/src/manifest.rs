@@ -288,7 +288,9 @@ mod tests {
         let m = Manifest::new("t1".into());
         m.save_atomic(&p).unwrap();
         assert_eq!(Manifest::load(&p).unwrap().unwrap(), m);
-        assert!(Manifest::load(&dir.path().join("nope.json")).unwrap().is_none());
+        assert!(Manifest::load(&dir.path().join("nope.json"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

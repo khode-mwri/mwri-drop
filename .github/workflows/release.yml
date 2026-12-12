@@ -1,0 +1,148 @@
+name: Release
+
+# Releases are deliberately manual. Nothing here runs on a push.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (e.g. v0.1.0)'
+        required: true
+      publish:
+        description: 'Actually publish (uncheck for a dry run)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive: zip
+          - os: macos-latest
+            target: universal-apple-darwin
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build (macOS universal)
+        if: matrix.target == 'universal-apple-darwin'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release -p mwri_drop_cli --target aarch64-apple-darwin
+          cargo build --release -p mwri_drop_cli --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/mwri-drop \
+            target/aarch64-apple-darwin/release/mwri-drop \
+            target/x86_64-apple-darwin/release/mwri-drop
+        env:
+          # Signing and notarization happen only when credentials are supplied;
+          # the repository must never contain them.
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+
+      - name: Build (other targets)
+        if: matrix.target != 'universal-apple-darwin'
+        run: cargo build --release -p mwri_drop_cli --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          case "${{ matrix.target }}" in
+            universal-apple-darwin) BIN=dist/mwri-drop ;;
+            *) BIN=target/${{ matrix.target }}/release/mwri-drop ;;
+          esac
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "dist/mwri-drop-${{ matrix.target }}.zip" "$BIN.exe" 2>/dev/null || \
+            7z a "dist/mwri-drop-${{ matrix.target }}.zip" "$BIN"
+          else
+            tar -czf "dist/mwri-drop-${{ matrix.target }}.tar.gz" -C "$(dirname $BIN)" "$(basename $BIN)"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mwri-drop-${{ matrix.target }}
+          path: dist/*
+
+  build-android:
+    name: build android APK/AAB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - run: cargo install cargo-ndk --locked
+      - run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p mwri_drop_ffi
+      - name: Release build
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "Building signed AAB"
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > /tmp/keystore.jks
+            ./gradlew --no-daemon bundleRelease assembleRelease \
+              -Pandroid.injected.signing.store.file=/tmp/keystore.jks \
+              -Pandroid.injected.signing.store.password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+              -Pandroid.injected.signing.key.alias="${{ secrets.ANDROID_KEY_ALIAS }}" \
+              -Pandroid.injected.signing.key.password="${{ secrets.ANDROID_KEY_PASSWORD }}"
+          else
+            echo "No keystore secret: producing a debug-signed APK, and saying so"
+            ./gradlew --no-daemon assembleDebug
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mwri-drop-android
+          path: |
+            android/app/build/outputs/**/*.apk
+            android/app/build/outputs/**/*.aab
+
+  publish:
+    name: publish release
+    needs: [build-desktop, build-android]
+    runs-on: ubuntu-latest
+    if: inputs.publish
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: artifacts/**/*
+          body: |
+            ## mwri-drop ${{ inputs.tag }}
+
+            See `docs/TEST_MATRIX.md` in this commit for exactly which cells are
+            verified by automation and which still need a physical device.
+
+            **Android note:** if no signing keystore was configured, the APK in
+            this release is **debug-signed** and is not suitable for distribution.

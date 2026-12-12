@@ -101,7 +101,10 @@ fn type_code(name: &str) -> u8 {
 
 #[test]
 fn vectors_cover_a_rejection_and_an_acceptance() {
-    let rejects = VECTORS.iter().filter(|v| matches!(v.expect, Expect::Error(_))).count();
+    let rejects = VECTORS
+        .iter()
+        .filter(|v| matches!(v.expect, Expect::Error(_)))
+        .count();
     let accepts = VECTORS.len() - rejects;
     assert!(rejects >= 3, "want several rejection vectors");
     assert!(accepts >= 2, "want several acceptance vectors");

@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Keep build times sane on shared runners.
+  CARGO_INCREMENTAL: 0
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------- lint
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # ---------------------------------------------------------------- tests
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-13          # Intel
+          - macos-latest      # Apple Silicon
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit + property + loopback integration
+        run: cargo test --workspace --all-targets -- --nocapture
+      - name: Interop tests (desktop <-> desktop, loopback sockets)
+        run: cargo test --workspace --test '*' --
+
+  # Linux static musl build: must run on distros we never install on.
+  musl:
+    name: static musl (x86_64 + aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+      - name: Build x86_64 musl
+        run: cargo build --release --target x86_64-unknown-linux-musl -p mwri_drop_cli
+      - name: Build aarch64 musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target aarch64-unknown-linux-musl -p mwri_drop_cli
+      - name: Verify static, runs in a minimal container
+        run: |
+          file target/x86_64-unknown-linux-musl/release/mwri-drop
+          ldd target/x86_64-unknown-linux-musl/release/mwri-drop 2>&1 | head -5 || true
+          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/b:ro" alpine:latest /b/mwri-drop --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mwri-drop-linux-musl
+          path: |
+            target/x86_64-unknown-linux-musl/release/mwri-drop
+            target/aarch64-unknown-linux-musl/release/mwri-drop
+
+  # Filesystem behaviour differs per distribution; test the ones we claim.
+  linux-distros:
+    name: linux distro matrix (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test inside ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} bash -c '
+            set -euo pipefail
+            if command -v apt-get >/dev/null; then
+              apt-get update -qq && apt-get install -y -qq curl build-essential pkg-config
+            else
+              dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config curl
+            fi
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo test -p mwri_drop_core
+          '
+
+  # ---------------------------------------------------------------- android
+  android:
+    name: android build + lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Rust for Android ABIs
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p mwri_drop_ffi
+      - name: Gradle assemble + lint
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug :app:lintDebug
+
+  # ---------------------------------------------------------------- security
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # ---------------------------------------------------------------- fuzz
+  fuzz:
+    name: fuzz (${{ matrix.target }}, 10m)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frame_parser, handshake, manifest_parser, path_sanitizer]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.target }}
+        run: |
+          cd fuzz
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -timeout=25
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/
+
+  # ------------------------------------------------------- fault injection
+  fault-injection:
+    name: fault injection (netem)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Enable netem
+        run: sudo modprobe sch_netem || true
+      - name: Loss / latency / jitter / bandwidth
+        run: cargo test -p mwri_drop_core --test fault_injection -- --test-threads=1 --nocapture
+        env:
+          RUST_LOG: info
+
+  # ------------------------------------------------------- sanitizers/miri
+  sanitizers:
+    name: ${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Run under ${{ matrix.sanitizer }}
+        env:
+          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
+          RUSTDOCFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
+        run: |
+          cargo +nightly test -p mwri_drop_core --target x86_64-unknown-linux-gnu \
+            -Zbuild-std --lib --tests
+
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo +nightly miri test -p mwri_drop_core --lib

@@ -13,7 +13,10 @@ pub struct Vector {
 
 #[derive(Debug)]
 pub enum Expect {
-    Frame { frame_type: &'static str, payload_len: u32 },
+    Frame {
+        frame_type: &'static str,
+        payload_len: u32,
+    },
     Error(&'static str),
 }
 

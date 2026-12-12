@@ -48,7 +48,11 @@ impl HostOs {
         {
             HostOs::Android
         }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_os = "android")))]
+        #[cfg(all(
+            not(target_os = "windows"),
+            not(target_os = "macos"),
+            not(target_os = "android")
+        ))]
         {
             HostOs::Linux
         }
@@ -81,7 +85,10 @@ impl std::fmt::Display for RenameReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RenameReason::IllegalChar { ch, replaced_with } => {
-                write!(f, "illegal character {ch:?} replaced with {replaced_with:?}")
+                write!(
+                    f,
+                    "illegal character {ch:?} replaced with {replaced_with:?}"
+                )
             }
             RenameReason::ReservedDeviceName { name } => {
                 write!(f, "reserved device name {name:?}")
@@ -133,10 +140,7 @@ fn is_windows_reserved(name: &str) -> Option<&'static str> {
     let stem = name.split('.').next().unwrap_or(name);
     let stem = stem.trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
-    WINDOWS_RESERVED
-        .iter()
-        .find(|r| **r == upper)
-        .copied()
+    WINDOWS_RESERVED.iter().find(|r| **r == upper).copied()
 }
 
 /// Sanitize a single path component for the destination OS.
@@ -340,7 +344,9 @@ pub fn safe_join(root: &Path, components: &[String]) -> Result<PathBuf> {
     let mut p = root.to_path_buf();
     for c in components {
         if c == ".." || c.contains('/') || c.contains('\\') {
-            return Err(Error::UnsafePath(format!("bad component {c:?} after validation")));
+            return Err(Error::UnsafePath(format!(
+                "bad component {c:?} after validation"
+            )));
         }
         p.push(c);
     }
@@ -406,8 +412,8 @@ impl NameAllocator {
         let mut reasons = Vec::new();
         let key = collision_key(desired, self.os);
 
-        if !self.used.contains_key(&key) {
-            self.used.insert(key, desired.to_string());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.used.entry(key.clone()) {
+            e.insert(desired.to_string());
             return (desired.to_string(), reasons);
         }
 
@@ -526,17 +532,20 @@ mod tests {
             "..",
             "a/b/../../../c",
         ] {
-            assert!(
-                validate_relative(bad).is_err(),
-                "should reject {bad:?}"
-            );
+            assert!(validate_relative(bad).is_err(), "should reject {bad:?}");
         }
     }
 
     #[test]
     fn accepts_normal_relative() {
-        assert_eq!(validate_relative("a/b/c.txt").unwrap(), vec!["a", "b", "c.txt"]);
-        assert_eq!(validate_relative("a\\b\\c.txt").unwrap(), vec!["a", "b", "c.txt"]);
+        assert_eq!(
+            validate_relative("a/b/c.txt").unwrap(),
+            vec!["a", "b", "c.txt"]
+        );
+        assert_eq!(
+            validate_relative("a\\b\\c.txt").unwrap(),
+            vec!["a", "b", "c.txt"]
+        );
         assert_eq!(validate_relative("./a//b").unwrap(), vec!["a", "b"]);
         assert_eq!(
             validate_relative("پوشه/فایل.txt").unwrap(),
@@ -546,13 +555,22 @@ mod tests {
 
     #[test]
     fn windows_reserved_names_renamed() {
-        for name in ["CON", "con", "CON.txt", "PRN.tar.gz", "AUX", "NUL", "COM1", "LPT9.dat"] {
+        for name in [
+            "CON",
+            "con",
+            "CON.txt",
+            "PRN.tar.gz",
+            "AUX",
+            "NUL",
+            "COM1",
+            "LPT9.dat",
+        ] {
             let s = sanitize_component(name, HostOs::Windows);
             assert_ne!(s.result, name, "{name} should have been renamed");
-            assert!(s.reasons.iter().any(|r| matches!(
-                r,
-                RenameReason::ReservedDeviceName { .. }
-            )));
+            assert!(s
+                .reasons
+                .iter()
+                .any(|r| matches!(r, RenameReason::ReservedDeviceName { .. })));
             assert!(!s.result.is_empty());
         }
     }
@@ -575,7 +593,7 @@ mod tests {
     fn trailing_dot_and_space_trimmed_on_windows() {
         let s = sanitize_component("report. . .", HostOs::Windows);
         assert_eq!(s.result, "report");
-        assert!(s.reasons.iter().any(|r| *r == RenameReason::TrailingDotOrSpace));
+        assert!(s.reasons.contains(&RenameReason::TrailingDotOrSpace));
     }
 
     #[test]
@@ -605,7 +623,9 @@ mod tests {
         assert_eq!(a.allocate("File.txt").0, "File.txt");
         let (second, reasons) = a.allocate("file.txt");
         assert_ne!(second.to_lowercase(), "file.txt");
-        assert!(reasons.iter().any(|r| matches!(r, RenameReason::Collision { .. })));
+        assert!(reasons
+            .iter()
+            .any(|r| matches!(r, RenameReason::Collision { .. })));
 
         let mut m = NameAllocator::new(HostOs::MacOs);
         m.allocate("File.txt");
@@ -623,7 +643,12 @@ mod tests {
         let nfd = "cafe\u{301}.txt"; // e + combining acute
         assert_ne!(nfc, nfd);
 
-        for os in [HostOs::Linux, HostOs::Windows, HostOs::MacOs, HostOs::Android] {
+        for os in [
+            HostOs::Linux,
+            HostOs::Windows,
+            HostOs::MacOs,
+            HostOs::Android,
+        ] {
             let mut a = NameAllocator::new(os);
             let (first, _) = a.allocate(nfc);
             let (second, _) = a.allocate(nfd);

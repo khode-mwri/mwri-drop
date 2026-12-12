@@ -36,7 +36,9 @@ pub enum Error {
     InvalidFlags(u8),
 
     // ---- handshake / protocol ----
-    #[error("peer speaks protocol major {peer}, this build supports major {supported}; update required")]
+    #[error(
+        "peer speaks protocol major {peer}, this build supports major {supported}; update required"
+    )]
     UnsupportedVersion { peer: u16, supported: u16 },
 
     #[error("handshake failed: {0}")]
@@ -130,9 +132,19 @@ mod tests {
     #[test]
     fn resumable_classification() {
         assert!(Error::Timeout(std::time::Duration::from_secs(1)).is_resumable());
-        assert!(Error::DestinationBusy { path: PathBuf::from("x") }.is_resumable());
-        assert!(Error::DestinationBusy { path: PathBuf::from("x") }.is_transient());
+        assert!(Error::DestinationBusy {
+            path: PathBuf::from("x")
+        }
+        .is_resumable());
+        assert!(Error::DestinationBusy {
+            path: PathBuf::from("x")
+        }
+        .is_transient());
         assert!(!Error::UnsafePath("..".into()).is_resumable());
-        assert!(!Error::BadMagic { expected: *b"MWRD", got: *b"XXXX" }.is_resumable());
+        assert!(!Error::BadMagic {
+            expected: *b"MWRD",
+            got: *b"XXXX"
+        }
+        .is_resumable());
     }
 }

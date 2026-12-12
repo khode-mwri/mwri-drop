@@ -150,14 +150,14 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
         IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         args.port,
     ))
-        .await
-        .map_err(|e| {
-            Error::Other(format!(
-                "cannot listen on port {}: {e}\n\
+    .await
+    .map_err(|e| {
+        Error::Other(format!(
+            "cannot listen on port {}: {e}\n\
                  Another mwri-drop may already be running, or the port is taken.",
-                args.port
-            ))
-        })?;
+            args.port
+        ))
+    })?;
     let bound_port = listener.local_addr().map_err(Error::Io)?.port();
 
     let advertiser = match discovery::advertise(bound_port, &device_name()) {
@@ -232,7 +232,8 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
             })
         );
     } else {
-        println!("\nTransfer complete: {} file(s), {}",
+        println!(
+            "\nTransfer complete: {} file(s), {}",
             report.files.len(),
             human_bytes(report.bytes_received)
         );
@@ -316,7 +317,8 @@ async fn run_send(args: SendArgs) -> Result<(), Error> {
     }
 
     let mut warns: Vec<String> = Vec::new();
-    let files = transfer::collect_sources(&args.paths, args.follow_symlinks, &mut |w| warns.push(w))?;
+    let files =
+        transfer::collect_sources(&args.paths, args.follow_symlinks, &mut |w| warns.push(w))?;
     for w in &warns {
         eprintln!("warning: {w}");
     }
@@ -348,6 +350,7 @@ async fn run_send(args: SendArgs) -> Result<(), Error> {
         streams: args.common.streams.max(1),
         deadline: Duration::from_secs(60),
         device_name: device_name(),
+        interrupt_after_bytes: None,
     };
 
     let progress = Progress::new(total, files.len() as u64);
@@ -431,7 +434,10 @@ async fn resolve_target(args: &SendArgs, json: bool) -> Result<SocketAddr, Error
                     .iter()
                     .map(|p| serde_json::json!({"name": p.name, "address": p.addr.to_string()}))
                     .collect();
-                println!("{}", serde_json::json!({"event": "ambiguous_targets", "peers": list}));
+                println!(
+                    "{}",
+                    serde_json::json!({"event": "ambiguous_targets", "peers": list})
+                );
                 return Err(Error::Other(
                     "several receivers found; pass --to to pick one".into(),
                 ));
