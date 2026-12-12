@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import androidx.annotation.RequiresApi
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
@@ -40,6 +41,7 @@ object MediaStorePublisher {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun publishViaMediaStore(context: Context, source: File, displayName: String): Uri? {
         val resolver = context.contentResolver
 
