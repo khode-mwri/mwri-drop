@@ -191,8 +191,18 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Build the host cdylib for JVM unit tests
+        # The conformance test drives the real Rust decoder through JNA. A JVM
+        # test cannot load an Android .so, so it gets a host build of the same
+        # library and JNA is pointed at it.
+        run: |
+          cargo build -p mwri_drop_ffi --lib
+          ls -l target/debug/libmwri_drop_ffi.so
+
       - name: Unit tests (protocol conformance runs against the Rust decoder)
         working-directory: android
+        env:
+          MWRI_DROP_NATIVE_DIR: ${{ github.workspace }}/target/debug
         run: gradle --no-daemon :app:testDebugUnitTest
 
       - name: Assemble and lint

@@ -60,6 +60,16 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            // The protocol conformance test drives the real Rust decoder through
+            // JNA. A JVM unit test cannot load the Android .so, so it needs a
+            // host build of the same cdylib; CI points this at target/debug.
+            // Without it the test is skipped with a reason rather than passing
+            // vacuously.
+            System.getenv("MWRI_DROP_NATIVE_DIR")?.takeIf { it.isNotBlank() }?.let { dir ->
+                it.systemProperty("jna.library.path", dir)
+            }
+        }
     }
 }
 
@@ -90,4 +100,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.0.21")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    // The @aar JNA artifact is for Android packaging; JVM unit tests need the
+    // plain jar, or JNA cannot resolve at all and every binding call throws.
+    testImplementation("net.java.dev.jna:jna:5.14.0")
 }
