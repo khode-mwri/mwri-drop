@@ -163,8 +163,8 @@ matrix that hides them is worse than no matrix.
 | QUIC transport (`--transport quic`) | **not implemented** | The flag parses and prints a notice; transfers use TCP. `quinn` is not wired in. Design note in `docs/DESIGN.md` §7. |
 | Zero-copy `TransmitFile` / `sendfile` | **not implemented** | Buffered reads everywhere. `docs/DESIGN.md` §1 explains why the naive version cannot coexist with per-chunk hashing, and the two-pass design that would. |
 | Android: Rust ABIs for arm64-v8a + x86_64 | **pass (CI)** | `cargo ndk` builds both in CI |
-| Android: Kotlin bindings generated from the core | **blocked (CI)** | `uniffi-bindgen generate --library` completes but writes no files; see BUG-009. A `mkdir -p` fix plus a hard assertion on the output is pushed and awaiting a run. |
-| Android: app compiles and lints | **blocked (CI)** | cannot compile until the bindings exist; the Kotlin `ERROR CLASS` errors are a symptom, not the cause |
+| Android: Kotlin bindings generated from the core | **blocked (CI)** | `uniffi-bindgen generate --library` is invoked but produces no files, and `cargo run` for it terminated with no output at all. Observed on run `77ec1ba`; exact symptom: the step ends after `Compiled N packages`. The step is now split (build the binary, then run it) so the next run attributes the failure. See BUG-009. |
+| Android: app compiles and lints | **blocked (CI)** | cannot compile until bindings exist; the `ERROR CLASS` errors are a symptom |
 | Android: installed and run on a device/emulator | **manual** | never run in this environment |
 | `--transport quic` benchmarks | **n/a** | depends on QUIC landing first |
 
