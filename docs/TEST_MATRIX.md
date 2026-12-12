@@ -160,9 +160,12 @@ matrix that hides them is worse than no matrix.
 
 | Item | Status | Note |
 | --- | --- | --- |
-| QUIC transport (`--transport quic`) | **not implemented** | The flag parses and prints a notice; transfers use TCP. `quinn` is not yet wired in. |
-| Zero-copy `TransmitFile` / `sendfile` | **not implemented** | Buffered reads everywhere. Correct, not yet fastest. |
-| Android app compiled and run | **configured** | Source complete; never built or launched in this environment (no Android SDK/NDK here). |
+| QUIC transport (`--transport quic`) | **not implemented** | The flag parses and prints a notice; transfers use TCP. `quinn` is not wired in. Design note in `docs/DESIGN.md` §7. |
+| Zero-copy `TransmitFile` / `sendfile` | **not implemented** | Buffered reads everywhere. `docs/DESIGN.md` §1 explains why the naive version cannot coexist with per-chunk hashing, and the two-pass design that would. |
+| Android: Rust ABIs for arm64-v8a + x86_64 | **pass (CI)** | `cargo ndk` builds both in CI |
+| Android: Kotlin bindings generated from the core | **pass (CI)** | uploaded as the `generated-kotlin-bindings` artifact |
+| Android: app compiles and lints | **in progress (CI)** | Kotlin compile errors being worked through against the generated API; see BUG-009 |
+| Android: installed and run on a device/emulator | **manual** | never run in this environment |
 | `--transport quic` benchmarks | **n/a** | depends on QUIC landing first |
 
 ## How to reproduce the local numbers

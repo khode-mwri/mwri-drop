@@ -68,7 +68,7 @@ object TransferEngine {
                 address = address,
                 code = code,
                 files = sources,
-                streams = 4u,
+                streams = 4u.toUShort(),
                 listener = listener,
             )
             Log.i(TAG, "sent ${summary.bytes} bytes in ${summary.files.size} files")
@@ -108,7 +108,7 @@ object TransferEngine {
                 port = port.toUShort(),
                 outDir = staging.absolutePath,
                 code = code,
-                streams = 4u,
+                streams = 4u.toUShort(),
                 autoAccept = true,
                 listener = listener,
             )

@@ -260,6 +260,43 @@ whole point of running the fuzzer rather than trusting that the paths agree.
 
 ---
 
+## BUG-009 — Kotlin bindings could not resolve, so every core symbol was an error type
+
+**Area:** Android / UniFFI integration
+**Debug pass:** 4
+**Severity:** medium — blocks the Android build entirely
+**Status:** mitigation applied; confirming CI run pending
+
+**Symptom.** After the manifest and icon were fixed, `:app:compileDebugKotlin`
+reported two errors:
+
+```
+saf/SafSource.kt:87  Type mismatch: inferred type is 'ERROR CLASS: ...'
+transfer/TransferEngine.kt:25  Property delegate must have a 'getValue(...)'
+```
+
+**Analysis.** Both errors are the *same* failure. Only two files reference the
+generated bindings directly, and in both the type resolves to `ERROR CLASS` —
+which Kotlin reports when a referenced class failed to compile. So the
+generated file itself was not compiling, and the `by lazy` error was a cascade,
+not a separate problem.
+
+**Root cause.** UniFFI generates `suspend fun` for `#[uniffi::export] async fn`.
+Those need `kotlinx.coroutines`, which the app did not declare. The generated
+source therefore failed to parse, and everything it defines became unresolvable.
+
+**Fix.** Added `kotlinx-coroutines-core` and `-android`, plus an unconditional
+CI upload of the generated bindings so any future breakage is diagnosed from
+the real generated API instead of from guesses about it. Also pinned the
+`streams` argument to `toUShort()` rather than relying on unsigned-literal
+inference.
+
+**Lesson recorded.** The first CI failure was a *task ordering* problem
+(aapt before Kotlin), so it hid the compile error entirely. CI now surfaces
+the bindings artifact on every run.
+
+---
+
 ## Known limitations carried forward
 
 Not bugs, but things a reader should not have to discover by surprise:
