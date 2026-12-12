@@ -129,6 +129,22 @@ harness now sends each top-level entry, matching `mwri-drop send *`.
 Recorded because a test bug that makes a product look broken is worth the same
 attention as the reverse.
 
+**Same class, twice more.** Two later tests asserted invariants that are false
+once a transfer *completes*:
+
+* `exhausted_retries_leave_no_bad_file` required "no file at all" after a
+  failed send (BUG-005) — but a file fully verified and renamed before the
+  sender noticed the dropped control channel is a success, not corruption;
+* `fifty_random_kills_never_lose_a_verified_chunk` required the verified-chunk
+  count never to decrease — but on completion the receiver **deletes the
+  manifest**, so the count legitimately drops to zero for the next attempt.
+
+Both now assert what actually matters: a file that exists at the final path
+must hash identically to the source, and the manifest must never lose chunks
+*while the transfer is still incomplete*. The pattern is consistent enough to
+state plainly: **in this protocol, completion is terminal, and any invariant
+phrased over "after an attempt" has to say whether that attempt finished.**
+
 ---
 
 ## BUG-007 — `cargo deny` blocked the build on two real findings
@@ -322,6 +338,50 @@ Two lessons recorded because they cost the most time:
 **Lesson recorded.** The first CI failure was a *task ordering* problem
 (aapt before Kotlin), so it hid the compile error entirely. CI now surfaces
 the bindings artifact on every run.
+
+---
+
+## BUG-010 — A directory of 10,000 files failed with a bare "early eof"
+
+**Area:** framing / manifest exchange
+**Debug pass:** 5 (large-input tests)
+**Severity:** high — the spec explicitly requires deep trees of 10,000 small files
+
+**Symptom.** A transfer of 10,000 small files failed:
+
+```
+10,000-file transfer must succeed: Io(Custom { kind: UnexpectedEof, error: "early eof" })
+```
+
+No protocol error, no clue about which frame, just a closed socket.
+
+**Root cause.** `MANIFEST_ACK` carries one entry per file — the relative path,
+the final name chosen on the receiver, and the already-verified chunk list. For
+10,000 files that frame is several megabytes. `FrameType::max_payload` gave
+every type except `CHUNK_DATA` and `MANIFEST` the 64 KiB default, so the
+receiver could not *encode* its own acknowledgement. `Frame::new` returned
+`FrameTooLarge`, the receiver dropped the connection, and the sender reported
+the only thing it could see: an unexpected EOF.
+
+Two design mistakes met here:
+
+1. the limits were chosen per frame *type* without asking which types scale
+   with the number of files;
+2. the receiver's failure was invisible to the sender. A `CANCEL` or `ERROR`
+   frame before closing would have said exactly what went wrong.
+
+**Fix.** `MANIFEST`, `MANIFEST_ACK` and `RESUME_STATE` may use the full 8 MiB
+payload; the global ceiling still bounds them, so a hostile peer cannot force
+an unbounded allocation. `docs/PROTOCOL.md` §3.2 now states that a manifest
+scales with file count and must not be assumed small.
+
+**Found by.** `ten_thousand_small_files_transfer`, a `#[ignore]`d test written
+specifically because the integration suite only covered small trees. The
+requirement said "deep directory trees, 10,000 small files"; the test suite had
+never actually tried it.
+
+**Regression test.** `manifest_ack_holds_a_large_tree` (a 4 MiB ack must
+encode, one byte over `MAX_PAYLOAD` must not) plus the 10,000-file test itself.
 
 ---
 

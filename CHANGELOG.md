@@ -30,8 +30,14 @@ version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
   sanitizers, Miri, `cargo audit` and `cargo deny`.
 - Benchmarks: data generation, loopback sanity checks, and a real-Wi-Fi script
   that prints a table to paste back.
-- Documentation: protocol, security threat model, Android notes, test matrix,
-  manual checklist, bug log.
+- Large-input tests: a file just over 4 GiB (verified byte-for-byte at
+  279 MB/s) and a directory of 10,000 small files. The latter found a real
+  framing bug — see `docs/BUGS.md` BUG-010.
+- A 50-round random-kill resume stress test, asserting that the verified-chunk
+  count never regresses while a transfer is incomplete and that the final file
+  is byte-identical.
+- Documentation: protocol, security threat model, Android notes, design
+  decisions, test matrix, manual checklist, bug log.
 
 ### Known gaps
 

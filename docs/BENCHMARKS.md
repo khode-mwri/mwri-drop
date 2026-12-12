@@ -34,6 +34,31 @@ An earlier run with a 20 MiB payload across three files (including a 0-byte
 file and a Persian filename) completed in 0.116 s ≈ 180 MB/s, also
 byte-identical.
 
+### Large inputs
+
+Measured with `cargo test --release --test large_files -- --ignored` on the same
+machine:
+
+| Case | Size | Time | Throughput | Result |
+| --- | ---: | ---: | ---: | --- |
+| Single file just over 4 GiB | 4 299 161 600 B | 14.7 s | **279 MB/s** | SHA-256 identical |
+| 10,000 small files in 100 directories | 10,000 files | 105.7 s | ~95 files/s | all contents verified |
+
+Two things worth knowing from those numbers:
+
+- **Crossing 4 GiB costs nothing.** Throughput at 4.3 GiB is *higher* than the
+  256 MiB run (279 vs 211 MB/s) because per-transfer overhead is amortised.
+  Nothing in the engine special-cases 32-bit boundaries, and this is the test
+  that would have caught it if something did — the file is a sparse skeleton
+  with a unique 16-byte marker at the start of every 4 MiB chunk, so a chunk
+  written to the wrong offset would be visible in the hash.
+- **10,000 small files is dominated by per-file cost, not bytes.** 105 s for
+  ~500 KB total means the cost is opening, hashing, `fsync`ing and renaming
+  10,000 files, plus one control round-trip per file to verify each one. That
+  is a real characteristic of the current design, not a bug — but it is the
+  obvious thing to optimise if trees of small files ever matter more than
+  single large files.
+
 ### What this says
 
 On loopback, **more streams is slower**. That is the expected shape and it is

@@ -70,7 +70,13 @@ impl FrameType {
             // A chunk is CHUNK_SIZE bytes plus the 40-byte prologue
             // (u32 file index + u32 chunk index + 32-byte BLAKE3 digest).
             FrameType::ChunkData => CHUNK_SIZE + 40,
-            FrameType::Manifest => MAX_PAYLOAD,
+            // Large by nature: a manifest describes every file, and its
+            // acknowledgement echoes every file name back. A tree of 10,000
+            // small files produces a multi-megabyte MANIFEST_ACK, which used
+            // to hit the 64 KiB default and fail the transfer with a bare
+            // "early eof" (BUG-010). Still bounded by MAX_PAYLOAD, so a
+            // hostile peer cannot make us allocate without limit.
+            FrameType::Manifest | FrameType::ManifestAck | FrameType::ResumeState => MAX_PAYLOAD,
             _ => 64 * 1024,
         }
     }
@@ -418,6 +424,33 @@ mod tests {
         let bytes = f.to_bytes().unwrap();
         assert_eq!(bytes.len(), HEADER_LEN + 3);
         assert_eq!(Frame::from_bytes(&bytes).unwrap(), f);
+    }
+
+    #[test]
+    fn manifest_ack_holds_a_large_tree() {
+        // Regression for BUG-010: a MANIFEST_ACK for 10,000 files is several
+        // megabytes. It used to be capped at the 64 KiB default, so the
+        // receiver failed to send it and the sender saw only "early eof".
+        let ack = vec![b'x'; 4 * 1024 * 1024];
+        assert!(
+            Frame::new(FrameType::ManifestAck, ack.clone()).is_ok(),
+            "a multi-megabyte MANIFEST_ACK must fit its own limit"
+        );
+
+        // Still bounded: one byte over MAX_PAYLOAD is rejected.
+        let too_big = vec![0u8; MAX_PAYLOAD as usize + 1];
+        assert!(matches!(
+            Frame::new(FrameType::ManifestAck, too_big),
+            Err(Error::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn small_frames_stay_small() {
+        // Widening the manifest limits must not widen everything.
+        assert_eq!(FrameType::Ping.max_payload(), 64 * 1024);
+        assert_eq!(FrameType::Hello.max_payload(), 64 * 1024);
+        assert_eq!(FrameType::ChunkData.max_payload(), CHUNK_SIZE + 40);
     }
 
     #[test]

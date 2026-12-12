@@ -50,15 +50,17 @@ pushed; a confirming run is pending.
 
 | Suite | Tests | Status | Where |
 | --- | ---: | --- | --- |
-| Unit tests (`src/**`, all modules) | 74 | **pass (local + CI)** | `cargo test -p mwri_drop_core --lib` |
+| Unit tests (`src/**`, all modules) | 77 | **pass (local + CI)** | `cargo test -p mwri_drop_core --lib` |
 | Protocol test vectors | 2 | **pass (local + CI)** | `cargo test --test vectors` |
 | Loopback integration (end-to-end over sockets) | 10 | **pass (local + CI)** | `cargo test --test loopback` |
 | Property tests (proptest) | 11 | **pass (local + CI)** | `cargo test --test properties` |
 | Fault injection | 6 | **pass (local + CI)** | `cargo test --test fault_injection` |
+| Resume stress (50 random kills) | 2 | **pass (local)** | `cargo test --test resume_stress` |
 | Cross-process interop (two CLI processes) | 2 | **pass (local + CI)** | `cargo test -p mwri_drop_cli --test cross_process` |
 | CLI unit tests | 3 | **pass (local + CI)** | `cargo test -p mwri_drop_cli` |
 | FFI unit tests | 4 | **pass (local + CI)** | `cargo test -p mwri_drop_ffi` |
-| **Total observed green** | **112** | | |
+| Large inputs (>4 GiB, 10k files) | 2 | **pass (local, `--ignored`)** | `cargo test --release --test large_files -- --ignored` |
+| **Total observed green** | **117** | | plus 2 ignored large-input tests, run separately |
 
 Environment used for "pass (local)": Windows 11 (10.0.26300) x64, Rust 1.100.1,
 `x86_64-pc-windows-gnu` toolchain with MinGW-w64 binutils.
@@ -102,8 +104,8 @@ SHA-256 manifest computed with `sha2` — not with this tool's own hasher.
 | Spaces and symbols in names | **pass (local)** | `roundtrip_file_suite` |
 | Deep directory tree | **pass (local)** | `roundtrip_file_suite` (`nested/a/b/c/`) |
 | Multi-chunk file (>4 MiB) | **pass (local)** | `roundtrip_file_suite` (9 MiB), `eight_streams_work` (12 MiB) |
-| File over 4 GiB | **configured** | `soak` job; needs a sparse-file host |
-| 10,000 small files | **manual** | `bench/gen_data.sh` + `run_loopback.sh`; not run here |
+| **File over 4 GiB** | **pass (local)** | `file_over_four_gib_transfers_byte_for_byte`: 4 299 161 600 bytes in 14.7 s (279 MB/s), SHA-256 identical. Uses a marked sparse file so a misplaced chunk shows up |
+| **10,000 small files** | **pass (local)** | `ten_thousand_small_files_transfer`: 10 000 files in 105.7 s, all contents verified. This test found BUG-010 |
 | 1 / 4 / 8 parallel streams | **pass (local)** | `single_stream_transfer_works`, `roundtrip_file_suite`, `eight_streams_work` |
 
 ## Integrity and resume
@@ -116,7 +118,7 @@ SHA-256 manifest computed with `sha2` — not with this tool's own hasher.
 | Resume skips verified chunks | **pass (local)** | `resume_after_interruption_sends_only_missing_chunks` |
 | Partial + manifest survive interruption | **pass (local)** | same test |
 | Atomic rename only after verification | **pass (local)** | `roundtrip_file_suite` asserts no leftovers |
-| 50× random-kill resume loop | **manual** | not automated yet |
+| **50× random-kill resume loop** | **pass (local)** | `fifty_random_kills_never_lose_a_verified_chunk`: 50 rounds, verified count never regresses while incomplete, final file byte-identical |
 | Stall detection (peer goes silent) | **pass (local)** | `stalled_peer_is_dropped_not_awaited_forever` |
 | Hostile 4 GiB header rejected pre-allocation | **pass (local)** | `hostile_oversize_header_rejected_without_allocation` |
 

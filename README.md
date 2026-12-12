@@ -163,6 +163,8 @@ payload, release build:
 | loopback, Windows x64 | TCP | 1 | 211.6 MB/s | SHA-256 match |
 | loopback, Windows x64 | TCP | 4 | 199.1 MB/s | SHA-256 match |
 | loopback, Windows x64 | TCP | 8 | 165.5 MB/s | SHA-256 match |
+| loopback, **4.3 GiB file** | TCP | 4 | **279 MB/s** | SHA-256 match, 14.7 s |
+| loopback, **10,000 files** | TCP | 4 | ~95 files/s | all verified, 105.7 s |
 | real Wi-Fi | — | — | _needs two devices_ | see `docs/MANUAL_TEST.md` |
 
 On loopback more streams is *slower*: the bottleneck is CPU and lock contention

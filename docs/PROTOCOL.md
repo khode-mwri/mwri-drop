@@ -63,11 +63,19 @@ the wrong threat model.
 | --- | ---: | --- |
 | Header size | 16 bytes, always | fixed by format; never negotiated |
 | Maximum payload, any frame | 8 MiB (8 388 608 B) | on decode, before allocation |
-| Maximum payload, `CHUNK_DATA` | 4 MiB + 32 B | on decode, before allocation |
+| Maximum payload, `CHUNK_DATA` | 4 MiB + 40 B | on decode, before allocation |
+| Maximum payload, `MANIFEST`, `MANIFEST_ACK`, `RESUME_STATE` | 8 MiB | on decode, before allocation |
 | Maximum payload, all other types | 64 KiB | on decode, before allocation |
 
-A decoder that receives `payload_len` above the ceiling **must** reject the
-frame without allocating a buffer of that size. See `frame.rs::decode_header`.
+`MANIFEST` and `MANIFEST_ACK` describe **every file** in a transfer and echo
+every destination name back, so they scale with the file count: a directory of
+10,000 small files produces a multi-megabyte frame. Capping them at the 64 KiB
+default broke exactly that case (see `docs/BUGS.md` BUG-010), which is why they
+are allowed the full 8 MiB. The global ceiling still applies, so a hostile peer
+cannot force an unbounded allocation.
+
+Implementations **must not** assume a 64 KiB manifest. They may assume it never
+exceeds 8 MiB, and must still reject anything larger without allocating.
 
 ### 3.3 Timeouts
 
