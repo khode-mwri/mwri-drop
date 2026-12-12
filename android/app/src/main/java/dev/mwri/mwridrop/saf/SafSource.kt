@@ -24,12 +24,12 @@ import uniffi.mwri_drop_ffi.SourceFileProvider
 class SafSource(
     private val context: Context,
     val uri: Uri,
-    override val relPath: String,
+    private val documentName: String,
 ) : SourceFileProvider {
 
     private val resolver: ContentResolver = context.contentResolver
 
-    /** Size in bytes, resolved once from the provider. */
+    /** Size in bytes, resolved once from the provider; -1 when unknown. */
     val resolvedSize: Long = querySize()
 
     private fun querySize(): Long {
@@ -42,16 +42,16 @@ class SafSource(
                 }
             }
         }
-        // Unknown size: fall back to streaming to count, which is the only
-        // option a provider leaves us. Bounded by the provider, not by us.
         return -1L
     }
 
-    override fun relPath(): String = relPath
+    // The generated UniFFI interface declares these as functions, not
+    // properties - matching it exactly is what lets the Kotlin build resolve.
+    override fun relPath(): String = documentName
 
     override fun size(): ULong {
         require(resolvedSize >= 0) {
-            "provider reports no size for $relPath; choose the file through the system picker instead"
+            "provider reports no size for $documentName; choose the file through the system picker instead"
         }
         return resolvedSize.toULong()
     }

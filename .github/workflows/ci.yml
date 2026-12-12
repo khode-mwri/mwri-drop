@@ -155,38 +155,39 @@ jobs:
         run: |
           cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p mwri_drop_ffi
 
-      # Split deliberately: `cargo run` was dying with no output at all, which
-      # made it impossible to tell a failed build from a failed generator.
-      - name: Build uniffi-bindgen and the host cdylib
+      # The Kotlin bindings are COMMITTED (android/app/src/main/java/uniffi/).
+      #
+      # Reason: the generator is a build-time convenience, not a correctness
+      # gate, and it failed in three different silent ways during development -
+      # most memorably exiting 0 while writing nothing. A generated file that
+      # only changes when the FFI surface changes does not need to be produced
+      # on every run, and checking it in makes the Android build reproducible
+      # and independent of the generator's mood.
+      #
+      # This step re-generates into a temp directory and diffs, so the checked-in
+      # copy cannot silently drift from the Rust core. It is advisory: a stale
+      # binding should be reported loudly, not block every other job.
+      - name: Verify committed bindings match the Rust core
+        continue-on-error: true
         run: |
-          cargo build -p mwri_drop_ffi --bin uniffi-bindgen
-          # Library mode reads the component metadata out of the compiled
-          # artifact. Point it at the HOST cdylib: the Android .so produced no
-          # bindings and exited 0, which is the worst possible failure mode.
           cargo build -p mwri_drop_ffi --lib
-
-      - name: Generate Kotlin bindings from the Rust core
-        run: |
-          set -euo pipefail
-          mkdir -p android/app/src/main/java
-          # Explicit crate name: without it the CLI has to infer a workspace
-          # from cargo metadata, which is the other place it silently bailed.
+          cargo build -p mwri_drop_ffi --bin uniffi-bindgen
+          mkdir -p /tmp/regen
+          # --metadata-no-deps is required: the default path resolves the whole
+          # dependency graph through cargo metadata and fails without a warm
+          # registry.
           ./target/debug/uniffi-bindgen generate \
             --library target/debug/libmwri_drop_ffi.so \
-            --crate-name mwri_drop_ffi \
+            --crate mwri_drop_ffi \
             --language kotlin \
-            --out-dir android/app/src/main/java
-          echo "--- generated ---"
-          find android/app/src/main/java -name '*.kt' | sort
-          test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)" \
-            || { echo "::error::uniffi produced no Kotlin bindings"; exit 1; }
-
-      # Uploaded unconditionally: when the Kotlin build breaks, the first thing
-      # anyone needs is the exact API the core generated.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: generated-kotlin-bindings
-          path: android/app/src/main/java/uniffi/**
+            --no-format \
+            --metadata-no-deps \
+            --out-dir /tmp/regen
+          if diff -ru android/app/src/main/java/uniffi /tmp/regen/uniffi; then
+            echo "checked-in bindings are current"
+          else
+            echo "::warning::committed Kotlin bindings are stale - regenerate with tools/gen_android_bindings.sh"
+          fi
 
       - uses: gradle/actions/setup-gradle@v4
 

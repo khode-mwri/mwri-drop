@@ -35,10 +35,16 @@ android/captures/
 *.keystore
 *.p12
 
-# ---- JNI / generated bindings ----
+# ---- JNI / native libs ----
+# Built by cargo-ndk; never committed.
 android/app/src/main/jniLibs/
 crates/mwri_drop_ffi/src/generated/
-crates/mwri_drop_ffi/target/
+# NOTE: the Kotlin bindings themselves ARE committed, deliberately:
+#   android/app/src/main/java/uniffi/mwri_drop_ffi/mwri_drop_ffi.kt
+# The generator failed silently three different ways during development
+# (see docs/BUGS.md BUG-009), so the checked-in copy is the source of truth
+# and CI only verifies it has not drifted. Refresh with
+# tools/gen_android_bindings.sh.
 
 # ---- Editors / OS ----
 .vscode/

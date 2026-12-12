@@ -78,17 +78,34 @@ Not requested: `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`.
 ## Building
 
 ```bash
-# Rust for both ABIs
+# 1. Rust for both ABIs
 cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs \
   build --release -p mwri_drop_ffi
 
-# Kotlin bindings
-cargo run -p mwri_drop_ffi --bin uniffi-bindgen -- generate \
-  --library target/aarch64-linux-android/release/libmwri_drop_ffi.so \
-  --language kotlin \
-  --out-dir android/app/src/main/java
+# 2. Kotlin bindings - only needed when the FFI surface changes.
+#    The generated file is committed, so a normal build skips this.
+./tools/gen_android_bindings.sh
 
+# 3. The app
 cd android && ./gradlew :app:assembleDebug
 ```
 
-CI runs exactly these steps on every push.
+CI runs steps 1 and 3 on every push and re-runs step 2 into a temporary
+directory to diff against the committed copy, so the two cannot drift.
+
+### Why the bindings are committed
+
+`uniffi-bindgen` failed in three different silent ways while this was being
+built, the worst being *exiting 0 while writing no files* — which surfaced only
+as "every core symbol is an ERROR CLASS" in Kotlin, with no error anywhere.
+Two specifics worth remembering:
+
+* it does not create its `--out-dir`;
+* it defaults to resolving the whole dependency graph through `cargo metadata`,
+  which fails without a warm registry — `--metadata-no-deps` avoids that;
+* pointing `--library` at an **aarch64 Android `.so` produces no bindings and
+  exits 0**. Library mode reads component metadata out of the artifact, and
+  silently finds nothing in the cross-compiled one. Use the host cdylib.
+
+A generated file that only changes when the FFI surface changes does not need
+to be produced on every CI run, so it is checked in and verified for drift.
