@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -149,6 +150,7 @@ private fun AppRoot(
 
 @Composable
 private fun ReceivePane() {
+    val context = LocalContext.current
     var code by remember { mutableStateOf(randomCode()) }
     var running by remember { mutableStateOf(false) }
     var address by remember { mutableStateOf("") }
@@ -209,7 +211,7 @@ private fun ReceivePane() {
             onClick = {
                 running = true
                 TransferService.startReceive(
-                    androidx.compose.ui.platform.LocalContext.current,
+                    context,
                     TransferService.DEFAULT_PORT,
                     code,
                 )
@@ -232,6 +234,7 @@ private fun SendPane(
     onPickFiles: () -> Unit,
     onShareConsumed: () -> Unit,
 ) {
+    val context = LocalContext.current
     var code by remember { mutableStateOf("") }
     var address by remember { mutableStateOf("") }
     var picked by remember { mutableStateOf(initialShares) }
@@ -274,7 +277,7 @@ private fun SendPane(
                 busy = true
                 status = "Starting…"
                 TransferService.startSend(
-                    androidx.compose.ui.platform.LocalContext.current,
+                    context,
                     address,
                     code,
                     picked.map(Uri::toString),
