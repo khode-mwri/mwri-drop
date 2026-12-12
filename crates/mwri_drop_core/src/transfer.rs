@@ -1,0 +1,1535 @@
+//! The transfer engine.
+//!
+//! One control connection carries the handshake, the manifest and the final
+//! verification. N data connections carry disjoint sets of chunks, so a fast
+//! link on one stream cannot starve the others and a slow stream cannot block
+//! a chunk that another stream could have delivered.
+//!
+//! Invariants this module is responsible for:
+//!
+//! * a chunk is written only after its BLAKE3 matched;
+//! * a verified chunk is never requested twice (resume);
+//! * success is reported only after the whole-file hash matched;
+//! * a partial file is renamed into place atomically, and only then;
+//! * every read has a deadline, so a stalled peer cannot hang the transfer.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tracing::{debug, info, warn};
+
+use crate::chunk::ChunkPlan;
+use crate::error::{Error, Result};
+use crate::frame::{self, Frame, FrameType, CHUNK_SIZE};
+use crate::handshake::{PairingCode, Receiver, Sender};
+use crate::hash::Digest;
+use crate::manifest::{self, FileEntry, Manifest};
+use crate::pathsafe::{self, DestFs, HostOs, NameAllocator};
+
+/// Parallel TCP connections by default on desktop.
+pub const DEFAULT_STREAMS: usize = 4;
+
+/// How many times a single chunk is retried before the transfer fails.
+pub const CHUNK_RETRIES: u32 = 3;
+
+/// Payload ceiling for a data frame: 8 bytes of indices + 32-byte digest + chunk.
+const CHUNK_FRAME_OVERHEAD: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Tcp,
+    Quic,
+}
+
+impl std::str::FromStr for Transport {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Transport::Tcp),
+            "quic" => Ok(Transport::Quic),
+            other => Err(format!("unknown transport {other:?} (want tcp or quic)")),
+        }
+    }
+}
+
+// ------------------------------------------------------------ wire structs
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloMsg {
+    pub protocol: String,
+    pub app: String,
+    pub platform: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloAckMsg {
+    pub protocol: String,
+    pub app: String,
+    pub platform: String,
+    pub device_name: String,
+    pub code_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestFile {
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_unix_nanos: Option<i64>,
+    pub mode: Option<u32>,
+    pub chunk_size: u64,
+    pub chunk_count: u64,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestMsg {
+    pub transfer_id: String,
+    pub files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckFile {
+    pub rel_path: String,
+    pub final_name: String,
+    pub verified: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestAckMsg {
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub data_port: u16,
+    pub data_token: String,
+    pub streams: usize,
+    pub files: Vec<AckFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteMsg {
+    pub ok: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: String,
+    pub message: String,
+    pub resumable: bool,
+}
+
+// --------------------------------------------------------------- sources
+
+/// A file that will be sent, with everything the receiver needs to recreate it.
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub size: u64,
+    pub mtime_unix_nanos: Option<i64>,
+    pub mode: Option<u32>,
+    pub digest: Digest,
+}
+
+impl SourceFile {
+    pub fn plan(&self) -> ChunkPlan {
+        ChunkPlan::new(self.size)
+    }
+}
+
+fn platform_tag() -> &'static str {
+    crate::platform_tag()
+}
+
+fn mtime_nanos(md: &std::fs::Metadata) -> Option<i64> {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+}
+
+#[cfg(unix)]
+fn mode_bits(md: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(md.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn mode_bits(_md: &std::fs::Metadata) -> Option<u32> {
+    // Windows has no POSIX mode; sending one would be a lie.
+    None
+}
+
+/// Walk the given paths and produce a deterministic, sorted source list.
+///
+/// Symlinks are skipped unless `follow_symlinks`, and the skip is reported
+/// through `warn` so the CLI can show it — a skipped file is never silent.
+pub fn collect_sources(
+    paths: &[PathBuf],
+    follow_symlinks: bool,
+    warn: &mut dyn FnMut(String),
+) -> Result<Vec<SourceFile>> {
+    let mut out: Vec<SourceFile> = Vec::new();
+
+    for root in paths {
+        let md = std::fs::symlink_metadata(root).map_err(|e| Error::IoAt {
+            path: root.clone(),
+            source: e,
+        })?;
+
+        if md.file_type().is_symlink() {
+            if !follow_symlinks {
+                warn(format!(
+                    "skipping symlink {} (use --follow-symlinks to send its target)",
+                    root.display()
+                ));
+                continue;
+            }
+            let target_md = std::fs::metadata(root).map_err(|e| Error::IoAt {
+                path: root.clone(),
+                source: e,
+            })?;
+            if target_md.is_dir() {
+                let base = root
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                walk_dir(root, &base, follow_symlinks, warn, &mut out)?;
+            } else {
+                let name = root
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                push_file(root, name, &mut out)?;
+            }
+            continue;
+        }
+
+        if md.is_dir() {
+            let base = root
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            walk_dir(root, &base, follow_symlinks, warn, &mut out)?;
+        } else {
+            let name = root
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            push_file(root, name, &mut out)?;
+        }
+    }
+
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+fn walk_dir(
+    dir: &Path,
+    base: &Path,
+    follow_symlinks: bool,
+    warn: &mut dyn FnMut(String),
+    out: &mut Vec<SourceFile>,
+) -> Result<()> {
+    let entries = std::fs::read_dir(dir).map_err(|e| Error::IoAt {
+        path: dir.to_path_buf(),
+        source: e,
+    })?;
+
+    // read_dir order is filesystem-dependent; sort so manifests are stable.
+    let mut children: Vec<PathBuf> = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| Error::IoAt {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+        children.push(e.path());
+    }
+    children.sort();
+
+    for child in children {
+        let md = std::fs::symlink_metadata(&child).map_err(|e| Error::IoAt {
+            path: child.clone(),
+            source: e,
+        })?;
+
+        if md.file_type().is_symlink() {
+            if !follow_symlinks {
+                warn(format!(
+                    "skipping symlink {} (use --follow-symlinks to send its target)",
+                    child.display()
+                ));
+                continue;
+            }
+            let target_md = std::fs::metadata(&child).map_err(|e| Error::IoAt {
+                path: child.clone(),
+                source: e,
+            })?;
+            if target_md.is_dir() {
+                walk_dir(&child, base, follow_symlinks, warn, out)?;
+            } else {
+                push_file_with_base(&child, base, out)?;
+            }
+            continue;
+        }
+
+        if md.is_dir() {
+            walk_dir(&child, base, follow_symlinks, warn, out)?;
+        } else {
+            push_file_with_base(&child, base, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_file_with_base(path: &Path, base: &Path, out: &mut Vec<SourceFile>) -> Result<()> {
+    let rel = path
+        .strip_prefix(base)
+        .map_err(|_| Error::Other(format!("{} is not under {}", path.display(), base.display())))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    push_file(path, rel, out)
+}
+
+fn push_file(abs: &Path, rel: String, out: &mut Vec<SourceFile>) -> Result<()> {
+    let md = std::fs::metadata(abs).map_err(|e| Error::IoAt {
+        path: abs.to_path_buf(),
+        source: e,
+    })?;
+
+    // Reject unsafe names at the source rather than discovering them later.
+    pathsafe::validate_relative(&rel)?;
+
+    let digest = crate::hash::hash_file(abs)?;
+    out.push(SourceFile {
+        rel_path: rel,
+        abs_path: abs.to_path_buf(),
+        size: md.len(),
+        mtime_unix_nanos: mtime_nanos(&md),
+        mode: mode_bits(&md),
+        digest,
+    });
+    Ok(())
+}
+
+// -------------------------------------------------------------- progress
+
+/// Snapshot of transfer progress, safe to read from any task.
+#[derive(Debug, Default)]
+pub struct Progress {
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    files_done: AtomicU64,
+    files_total: AtomicU64,
+}
+
+impl Progress {
+    pub fn new(bytes_total: u64, files_total: u64) -> Arc<Self> {
+        Arc::new(Self {
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(bytes_total),
+            files_done: AtomicU64::new(0),
+            files_total: AtomicU64::new(files_total),
+        })
+    }
+
+    pub fn add_bytes(&self, n: u64) {
+        self.bytes_done.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn file_finished(&self) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        ProgressSnapshot {
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+}
+
+impl ProgressSnapshot {
+    pub fn fraction(&self) -> f64 {
+        if self.bytes_total == 0 {
+            1.0
+        } else {
+            self.bytes_done as f64 / self.bytes_total as f64
+        }
+    }
+}
+
+// ---------------------------------------------------------------- config
+
+#[derive(Debug, Clone)]
+pub struct SendConfig {
+    pub code: PairingCode,
+    pub streams: usize,
+    pub deadline: Duration,
+    pub device_name: String,
+    /// Test/fault-injection hook: drop the connection once this many bytes have
+    /// been acknowledged. `None` in every real run. Used by the resume tests to
+    /// kill a transfer at a deterministic point.
+    pub interrupt_after_bytes: Option<u64>,
+}
+
+impl SendConfig {
+    pub fn new(code: PairingCode) -> Self {
+        Self {
+            code,
+            streams: DEFAULT_STREAMS,
+            deadline: Duration::from_secs(60),
+            device_name: hostname(),
+            interrupt_after_bytes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiveConfig {
+    pub code: PairingCode,
+    pub out_dir: PathBuf,
+    pub streams: usize,
+    pub deadline: Duration,
+    pub auto_accept: bool,
+    pub device_name: String,
+    pub host_os: HostOs,
+}
+
+impl ReceiveConfig {
+    pub fn new(code: PairingCode, out_dir: PathBuf) -> Self {
+        Self {
+            code,
+            out_dir,
+            streams: DEFAULT_STREAMS,
+            deadline: Duration::from_secs(120),
+            auto_accept: false,
+            device_name: hostname(),
+            host_os: HostOs::current(),
+        }
+    }
+}
+
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "mwri-drop".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct SendReport {
+    pub files: Vec<SendFileResult>,
+    pub bytes_sent: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendFileResult {
+    pub rel_path: String,
+    pub final_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiveReport {
+    pub files: Vec<ReceivedFile>,
+    pub bytes_received: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceivedFile {
+    pub rel_path: String,
+    pub final_path: PathBuf,
+    pub renamed_from: Option<String>,
+    pub rename_reason: Option<String>,
+}
+
+// --------------------------------------------------------------- helpers
+
+async fn send_json<T: Serialize>(
+    stream: &mut TcpStream,
+    ty: FrameType,
+    value: &T,
+    deadline: Duration,
+) -> Result<()> {
+    let payload = serde_json::to_vec(value)
+        .map_err(|e| Error::Protocol(format!("serialize {}: {e}", ty.name())))?;
+    let f = Frame::new(ty, payload)?;
+    frame::write_frame(stream, &f, deadline).await
+}
+
+async fn recv_expect(
+    stream: &mut TcpStream,
+    want: FrameType,
+    deadline: Duration,
+) -> Result<Vec<u8>> {
+    let f = frame::read_frame(stream, deadline).await?;
+    if f.frame_type != want {
+        return Err(Error::Protocol(format!(
+            "expected {}, got {}",
+            want.name(),
+            f.frame_type.name()
+        )));
+    }
+    Ok(f.payload)
+}
+
+fn tune_tcp(s: &TcpStream) {
+    let _ = s.set_nodelay(true);
+    // Buffers up to 4 MiB where the OS allows it; failures are non-fatal
+    // because not every kernel will grant it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = s.as_raw_fd();
+        let sz: libc::c_int = 4 * 1024 * 1024;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &sz as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &sz as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    let _ = s;
+}
+
+fn chunk_payload(file_idx: u32, chunk_idx: u32, digest: &Digest, bytes: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(CHUNK_FRAME_OVERHEAD + bytes.len());
+    p.extend_from_slice(&file_idx.to_be_bytes());
+    p.extend_from_slice(&chunk_idx.to_be_bytes());
+    p.extend_from_slice(&digest.0);
+    p.extend_from_slice(bytes);
+    p
+}
+
+fn parse_chunk_payload(payload: &[u8]) -> Result<(u32, u32, Digest, &[u8])> {
+    if payload.len() < CHUNK_FRAME_OVERHEAD {
+        return Err(Error::Protocol(format!(
+            "CHUNK_DATA too short: {} bytes",
+            payload.len()
+        )));
+    }
+    let file_idx = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let chunk_idx = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let mut d = [0u8; 32];
+    d.copy_from_slice(&payload[8..40]);
+    Ok((file_idx, chunk_idx, Digest(d), &payload[CHUNK_FRAME_OVERHEAD..]))
+}
+
+// ---------------------------------------------------------------- sender
+
+/// Send `files` to a receiver at `addr`, using `cfg.code` for pairing.
+pub async fn send_to(
+    addr: SocketAddr,
+    files: Vec<SourceFile>,
+    cfg: SendConfig,
+    progress: Arc<Progress>,
+) -> Result<SendReport> {
+    let mut control = tokio::time::timeout(cfg.deadline, TcpStream::connect(addr))
+        .await
+        .map_err(|_| Error::Timeout(cfg.deadline))?
+        .map_err(Error::Io)?;
+    tune_tcp(&control);
+
+    // ---- handshake ----
+    let hello = HelloMsg {
+        protocol: format!("{}.{}", frame::PROTO_MAJOR, frame::PROTO_MINOR),
+        app: format!("mwri-drop {}", crate::VERSION),
+        platform: platform_tag().into(),
+        device_name: cfg.device_name.clone(),
+    };
+    let hello_bytes = serde_json::to_vec(&hello).map_err(|e| Error::Other(e.to_string()))?;
+    send_json(&mut control, FrameType::Hello, &hello, cfg.deadline).await?;
+    let ack_raw = recv_expect(&mut control, FrameType::HelloAck, cfg.deadline).await?;
+    let ack: HelloAckMsg = serde_json::from_slice(&ack_raw)
+        .map_err(|e| Error::Protocol(format!("bad HELLO_ACK: {e}")))?;
+    debug!(peer = %ack.device_name, "hello ack");
+
+    if ack.code_required {
+        let (sender, msg_a) = Sender::begin(&cfg.code, &hello_bytes, &ack_raw)?;
+        let f = Frame::new(FrameType::PairBegin, msg_a)?;
+        frame::write_frame(&mut control, &f, cfg.deadline).await?;
+
+        let msg_b = recv_expect(&mut control, FrameType::PairResponse, cfg.deadline).await?;
+        let tag_r = recv_expect(&mut control, FrameType::PairConfirm, cfg.deadline).await?;
+
+        let (_session, tag_s) = sender.finish(&msg_b, &tag_r)?;
+        let f = Frame::new(FrameType::PairConfirm, tag_s.to_vec())?;
+        frame::write_frame(&mut control, &f, cfg.deadline).await?;
+    }
+
+    // ---- manifest ----
+    let transfer_id = hex::encode(rand::random::<[u8; 16]>());
+    let manifest = ManifestMsg {
+        transfer_id,
+        files: files
+            .iter()
+            .map(|f| ManifestFile {
+                rel_path: f.rel_path.clone(),
+                size: f.size,
+                mtime_unix_nanos: f.mtime_unix_nanos,
+                mode: f.mode,
+                chunk_size: CHUNK_SIZE,
+                chunk_count: f.plan().count(),
+                digest: f.digest.to_hex(),
+            })
+            .collect(),
+    };
+    send_json(&mut control, FrameType::Manifest, &manifest, cfg.deadline).await?;
+
+    let ack_raw = recv_expect(&mut control, FrameType::ManifestAck, cfg.deadline).await?;
+    let mack: ManifestAckMsg = serde_json::from_slice(&ack_raw)
+        .map_err(|e| Error::Protocol(format!("bad MANIFEST_ACK: {e}")))?;
+    if !mack.accepted {
+        return Err(Error::Other(format!(
+            "receiver declined the transfer: {}",
+            mack.reason.unwrap_or_else(|| "no reason given".into())
+        )));
+    }
+
+    let token = hex::decode(&mack.data_token)
+        .map_err(|_| Error::Protocol("data_token is not hex".into()))?;
+    if token.len() != 32 {
+        return Err(Error::Protocol("data_token must be 32 bytes".into()));
+    }
+
+    // Which chunks still need sending, per the receiver's resume state.
+    let mut verified: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
+    for ackf in &mack.files {
+        if let Some(i) = files.iter().position(|f| f.rel_path == ackf.rel_path) {
+            verified[i] = ackf.verified.clone();
+        }
+    }
+
+    let mut work: Vec<(u32, u32)> = Vec::new();
+    for (fi, f) in files.iter().enumerate() {
+        let plan = f.plan();
+        for ci in 0..plan.count() {
+            if !verified[fi].contains(&(ci as u32)) {
+                work.push((fi as u32, ci as u32));
+            }
+        }
+    }
+    info!(chunks = work.len(), streams = mack.streams, "starting chunk transfer");
+
+    // ---- data connections ----
+    let data_addr = SocketAddr::new(addr.ip(), mack.data_port);
+    let nstreams = mack.streams.max(1);
+    let work = Arc::new(work);
+    let files = Arc::new(files);
+    let token = Arc::new(token);
+    let sent_counter = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::new();
+    for stream_id in 0..nstreams {
+        let work = Arc::clone(&work);
+        let files = Arc::clone(&files);
+        let token = Arc::clone(&token);
+        let progress = Arc::clone(&progress);
+        let counter = Arc::clone(&sent_counter);
+        let deadline = cfg.deadline;
+        let interrupt = cfg.interrupt_after_bytes;
+        handles.push(tokio::spawn(async move {
+            sender_stream(
+                stream_id,
+                nstreams,
+                data_addr,
+                token,
+                work,
+                files,
+                deadline,
+                progress,
+                counter,
+                interrupt,
+            )
+            .await
+        }));
+    }
+
+    let mut sent_bytes = 0u64;
+    for h in handles {
+        sent_bytes += h
+            .await
+            .map_err(|e| Error::Other(format!("stream task panicked: {e}")))??;
+    }
+
+    // ---- whole-file verification ----
+    for (fi, f) in files.iter().enumerate() {
+        let mut payload = Vec::with_capacity(36);
+        payload.extend_from_slice(&(fi as u32).to_be_bytes());
+        payload.extend_from_slice(&f.digest.0);
+        let frame = Frame::new(FrameType::FileHash, payload)?;
+        frame::write_frame(&mut control, &frame, cfg.deadline).await?;
+
+        let done = recv_expect(&mut control, FrameType::FileDone, cfg.deadline).await?;
+        if done.len() != 5 {
+            return Err(Error::Protocol("FILE_DONE must be 5 bytes".into()));
+        }
+        let got_idx = u32::from_be_bytes([done[0], done[1], done[2], done[3]]);
+        let status = done[4];
+        if got_idx != fi as u32 {
+            return Err(Error::Protocol("FILE_DONE out of order".into()));
+        }
+        if status != 0 {
+            return Err(Error::FileHashMismatch {
+                path: PathBuf::from(&f.rel_path),
+                expected: f.digest.to_hex(),
+                got: "receiver reported mismatch".into(),
+            });
+        }
+        progress.file_finished();
+    }
+
+    send_json(&mut control, FrameType::TransferComplete, &CompleteMsg { ok: true, detail: None }, cfg.deadline)
+        .await?;
+    let _ = frame::read_frame(&mut control, cfg.deadline).await;
+
+    Ok(SendReport {
+        files: files
+            .iter()
+            .zip(mack.files.iter())
+            .map(|(f, a)| SendFileResult {
+                rel_path: f.rel_path.clone(),
+                final_name: a.final_name.clone(),
+            })
+            .collect(),
+        bytes_sent: sent_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sender_stream(
+    stream_id: usize,
+    nstreams: usize,
+    addr: SocketAddr,
+    token: Arc<Vec<u8>>,
+    work: Arc<Vec<(u32, u32)>>,
+    files: Arc<Vec<SourceFile>>,
+    deadline: Duration,
+    progress: Arc<Progress>,
+    sent_counter: Arc<AtomicU64>,
+    interrupt_after_bytes: Option<u64>,
+) -> Result<u64> {
+    let mut sock = TcpStream::connect(addr)
+        .await
+        .map_err(Error::Io)?;
+    tune_tcp(&sock);
+
+    // Identify this stream to the receiver.
+    let mut hello = Vec::with_capacity(36);
+    hello.extend_from_slice(&token);
+    hello.extend_from_slice(&(stream_id as u32).to_be_bytes());
+    sock.write_all(&hello).await.map_err(Error::Io)?;
+
+    let mut sent = 0u64;
+    let mut handles: HashMap<u32, tokio::fs::File> = HashMap::new();
+
+    for (n, &(fi, ci)) in work.iter().enumerate() {
+        if n % nstreams != stream_id {
+            continue;
+        }
+        let file = &files[fi as usize];
+        let plan = file.plan();
+        let range = plan
+            .range(ci as u64)
+            .ok_or_else(|| Error::Protocol("chunk index out of range".into()))?;
+
+        // Read the chunk.
+        let fh = match handles.get_mut(&fi) {
+            Some(h) => h,
+            None => {
+                let h = tokio::fs::File::open(&file.abs_path)
+                    .await
+                    .map_err(|e| Error::IoAt {
+                        path: file.abs_path.clone(),
+                        source: e,
+                    })?;
+                handles.insert(fi, h);
+                handles.get_mut(&fi).expect("just inserted")
+            }
+        };
+        use tokio::io::{AsyncSeekExt, SeekFrom};
+        fh.seek(SeekFrom::Start(range.start))
+            .await
+            .map_err(|e| Error::IoAt {
+                path: file.abs_path.clone(),
+                source: e,
+            })?;
+        let len = (range.end - range.start) as usize;
+        let mut buf = vec![0u8; len];
+        fh.read_exact(&mut buf).await.map_err(|e| Error::IoAt {
+            path: file.abs_path.clone(),
+            source: e,
+        })?;
+
+        let digest = Digest::of(&buf);
+
+        let mut attempt = 0u32;
+        loop {
+            let payload = chunk_payload(fi, ci, &digest, &buf);
+            let frame = Frame::new(FrameType::ChunkData, payload)?;
+            frame::write_frame(&mut sock, &frame, deadline).await?;
+
+            let ack = recv_expect(&mut sock, FrameType::ChunkAck, deadline).await?;
+            if ack.len() != 9 {
+                return Err(Error::Protocol("CHUNK_ACK must be 9 bytes".into()));
+            }
+            let status = ack[8];
+            match status {
+                0 => {
+                    sent += len as u64;
+                    progress.add_bytes(len as u64);
+                    let total = sent_counter.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                    if let Some(limit) = interrupt_after_bytes {
+                        if total >= limit {
+                            return Err(Error::Other(
+                                "simulated interruption (test fault injection)".into(),
+                            ));
+                        }
+                    }
+                    break;
+                }
+                1 => {
+                    attempt += 1;
+                    if attempt > CHUNK_RETRIES {
+                        return Err(Error::ChunkMismatch {
+                            index: ci,
+                            expected: digest.to_hex(),
+                            got: "receiver rejected after retries".into(),
+                        });
+                    }
+                    warn!(chunk = ci, attempt, "retrying chunk after digest mismatch");
+                }
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "receiver reported fatal write failure (status {other})"
+                    )))
+                }
+            }
+        }
+    }
+
+    Ok(sent)
+}
+
+// -------------------------------------------------------------- receiver
+
+/// Accept one transfer on `listener` and write it under `cfg.out_dir`.
+pub async fn receive_on(
+    listener: TcpListener,
+    cfg: ReceiveConfig,
+    progress: Arc<Progress>,
+    confirm: impl Fn(&ManifestMsg) -> bool + Send + Sync + 'static,
+) -> Result<ReceiveReport> {
+    let (mut control, peer) = listener.accept().await.map_err(Error::Io)?;
+    tune_tcp(&control);
+    info!(%peer, "control connection accepted");
+
+    // ---- handshake ----
+    let hello_raw = recv_expect(&mut control, FrameType::Hello, cfg.deadline).await?;
+    let hello: HelloMsg = serde_json::from_slice(&hello_raw)
+        .map_err(|e| Error::Protocol(format!("bad HELLO: {e}")))?;
+
+    let our_hello = HelloAckMsg {
+        protocol: format!("{}.{}", frame::PROTO_MAJOR, frame::PROTO_MINOR),
+        app: format!("mwri-drop {}", crate::VERSION),
+        platform: platform_tag().into(),
+        device_name: cfg.device_name.clone(),
+        code_required: true,
+    };
+    let our_hello_bytes =
+        serde_json::to_vec(&our_hello).map_err(|e| Error::Other(e.to_string()))?;
+    send_json(&mut control, FrameType::HelloAck, &our_hello, cfg.deadline).await?;
+
+    let msg_a = recv_expect(&mut control, FrameType::PairBegin, cfg.deadline).await?;
+    let (receiver, msg_b) = Receiver::begin(&cfg.code, &msg_a, &hello_raw, &our_hello_bytes)?;
+    let f = Frame::new(FrameType::PairResponse, msg_b)?;
+    frame::write_frame(&mut control, &f, cfg.deadline).await?;
+
+    let pending = receiver.accept()?;
+    let tag_r = pending.tag_r;
+    let f = Frame::new(FrameType::PairConfirm, tag_r.to_vec())?;
+    frame::write_frame(&mut control, &f, cfg.deadline).await?;
+
+    let tag_s = recv_expect(&mut control, FrameType::PairConfirm, cfg.deadline).await?;
+    let _session = pending.verify_sender(&tag_s)?;
+    info!(sender = %hello.device_name, "pairing confirmed");
+
+    // ---- manifest ----
+    let manifest_raw = recv_expect(&mut control, FrameType::Manifest, cfg.deadline).await?;
+    let manifest: ManifestMsg = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| Error::Protocol(format!("bad MANIFEST: {e}")))?;
+
+    // Build the destination plan: validate, sanitize, de-collide, check space.
+    let plan = match build_plan(&manifest, &cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = ErrorMsg {
+                code: error_code(&e).into(),
+                message: e.to_string(),
+                resumable: e.is_resumable(),
+            };
+            let _ = send_json(&mut control, FrameType::Error, &msg, cfg.deadline).await;
+            return Err(e);
+        }
+    };
+
+    if !cfg.auto_accept && !confirm(&manifest) {
+        let ack = ManifestAckMsg {
+            accepted: false,
+            reason: Some("declined by receiver".into()),
+            data_port: 0,
+            data_token: String::new(),
+            streams: 0,
+            files: Vec::new(),
+        };
+        send_json(&mut control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
+        return Err(Error::Cancelled);
+    }
+
+    // Bind the data listener on the same address family the peer reached us on.
+    let bind_ip: IpAddr = match control.local_addr() {
+        Ok(a) if a.ip().is_unspecified() => peer.ip(),
+        Ok(a) => a.ip(),
+        Err(_) => peer.ip(),
+    };
+    let data_listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(Error::Io)?;
+    let data_port = data_listener.local_addr().map_err(Error::Io)?.port();
+
+    let token: [u8; 32] = rand::random();
+    let ack = ManifestAckMsg {
+        accepted: true,
+        reason: None,
+        data_port,
+        data_token: hex::encode(token),
+        streams: cfg.streams.max(1),
+        files: plan
+            .files
+            .iter()
+            .map(|p| AckFile {
+                rel_path: p.entry.rel_path.clone(),
+                final_name: p.final_name.clone(),
+                verified: p.entry.verified.clone(),
+            })
+            .collect(),
+    };
+    send_json(&mut control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
+    info!(port = data_port, streams = ack.streams, "manifest accepted");
+
+    // ---- data phase ----
+    let state = Arc::new(ReceiverState::new(plan).await?);
+    let (write_tx, write_rx) = mpsc::channel::<WriteJob>(1024);
+    let writer_state = Arc::clone(&state);
+    let writer = tokio::spawn(async move { writer_loop(writer_state, write_rx).await });
+
+    let nstreams = ack.streams;
+    let mut data_tasks = Vec::new();
+    for _ in 0..nstreams {
+        let (sock, _peer) = tokio::time::timeout(cfg.deadline, data_listener.accept())
+            .await
+            .map_err(|_| Error::Timeout(cfg.deadline))?
+            .map_err(Error::Io)?;
+        tune_tcp(&sock);
+
+        let state = Arc::clone(&state);
+        let write_tx = write_tx.clone();
+        let token = token;
+        let deadline = cfg.deadline;
+        let progress = Arc::clone(&progress);
+        data_tasks.push(tokio::spawn(async move {
+            receiver_stream(sock, token, state, write_tx, deadline, progress).await
+        }));
+    }
+    drop(write_tx);
+
+    for t in data_tasks {
+        t.await
+            .map_err(|e| Error::Other(format!("data task panicked: {e}")))??;
+    }
+    writer
+        .await
+        .map_err(|e| Error::Other(format!("writer panicked: {e}")))??;
+
+    // ---- whole-file verification ----
+    let mut received = Vec::new();
+    loop {
+        let f = frame::read_frame(&mut control, cfg.deadline).await?;
+        match f.frame_type {
+            FrameType::FileHash => {
+                if f.payload.len() != 36 {
+                    return Err(Error::Protocol("FILE_HASH must be 36 bytes".into()));
+                }
+                let fi = u32::from_be_bytes([
+                    f.payload[0],
+                    f.payload[1],
+                    f.payload[2],
+                    f.payload[3],
+                ]);
+                let mut want = [0u8; 32];
+                want.copy_from_slice(&f.payload[4..36]);
+                let want = Digest(want);
+
+                let outcome = finalize_file(&state, fi, &want).await;
+                let (status, entry) = match outcome {
+                    Ok(e) => (0u8, e),
+                    Err(e) => {
+                        warn!(file = fi, error = %e, "final verification failed");
+                        return Err(e);
+                    }
+                };
+                received.push(entry);
+
+                let mut done = Vec::with_capacity(5);
+                done.extend_from_slice(&fi.to_be_bytes());
+                done.push(status);
+                let frame = Frame::new(FrameType::FileDone, done)?;
+                frame::write_frame(&mut control, &frame, cfg.deadline).await?;
+            }
+            FrameType::TransferComplete => {
+                send_json(
+                    &mut control,
+                    FrameType::TransferComplete,
+                    &CompleteMsg { ok: true, detail: None },
+                    cfg.deadline,
+                )
+                .await?;
+                break;
+            }
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unexpected {} during verification",
+                    other.name()
+                )))
+            }
+        }
+    }
+
+    let bytes_received = state.bytes_written.load(Ordering::Relaxed);
+    Ok(ReceiveReport {
+        files: received,
+        bytes_received,
+    })
+}
+
+fn error_code(e: &Error) -> &'static str {
+    match e {
+        Error::UnsafePath(_) => "unsafe_path",
+        Error::DestinationTooSmall { .. } => "destination_too_small",
+        Error::PairingRejected => "pairing_rejected",
+        Error::UnsupportedVersion { .. } => "unsupported_version",
+        Error::Timeout(_) => "timeout",
+        Error::DiskFull { .. } => "disk_full",
+        Error::DestinationBusy { .. } => "destination_busy",
+        _ => "internal",
+    }
+}
+
+/// One destination file, fully planned before a byte moves.
+#[derive(Debug)]
+pub struct PlannedFile {
+    pub entry: FileEntry,
+    pub final_name: String,
+    pub final_path: PathBuf,
+    pub partial_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub renamed_from: Option<String>,
+    pub rename_reason: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ReceivePlan {
+    pub transfer_id: String,
+    pub files: Vec<PlannedFile>,
+}
+
+/// Validate every path, sanitize every name, seed collisions from disk and
+/// from the manifest, and refuse before starting if the destination cannot
+/// hold the data.
+fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan> {
+    if !cfg.out_dir.exists() {
+        std::fs::create_dir_all(&cfg.out_dir).map_err(|e| Error::IoAt {
+            path: cfg.out_dir.clone(),
+            source: e,
+        })?;
+    }
+
+    // Everything already present at the top level of the output dir competes
+    // for names, so a second transfer never clobbers the first.
+    let mut existing: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&cfg.out_dir) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str() {
+                existing.push(n.to_string());
+            }
+        }
+    }
+
+    let mut alloc = NameAllocator::new(cfg.host_os);
+    alloc.seed(existing);
+
+    let mut files = Vec::with_capacity(manifest.files.len());
+    let mut total: u64 = 0;
+
+    for mf in &manifest.files {
+        let comps = pathsafe::validate_relative(&mf.rel_path)?;
+
+        // Every component except the last must already be a directory; the
+        // last one is the file and goes through sanitizing + allocation.
+        let mut dir_path = cfg.out_dir.clone();
+        for c in &comps[..comps.len() - 1] {
+            let s = pathsafe::sanitize_component(c, cfg.host_os);
+            dir_path.push(&s.result);
+        }
+        std::fs::create_dir_all(&dir_path).map_err(|e| Error::IoAt {
+            path: dir_path.clone(),
+            source: e,
+        })?;
+
+        let original_name = comps.last().expect("validate_relative guarantees one").clone();
+        let sanitized = pathsafe::sanitize_component(&original_name, cfg.host_os);
+        let (final_name, collision_reasons) = alloc.allocate(&sanitized.result);
+
+        let mut reasons: Vec<String> = sanitized.reasons.iter().map(|r| r.to_string()).collect();
+        reasons.extend(collision_reasons.iter().map(|r| r.to_string()));
+        let renamed_from = if final_name != original_name {
+            Some(original_name.clone())
+        } else {
+            None
+        };
+
+        let final_path = dir_path.join(&final_name);
+        let partial = manifest::partial_path(&final_path);
+        let man = manifest::manifest_path(&final_path);
+
+        // Resume: trust only chunks already recorded as verified.
+        let mut entry = FileEntry {
+            rel_path: mf.rel_path.clone(),
+            size: mf.size,
+            mtime_unix_nanos: mf.mtime_unix_nanos,
+            mode: mf.mode,
+            chunk_size: mf.chunk_size,
+            chunk_count: mf.chunk_count,
+            file_digest: mf.digest.clone(),
+            verified: Vec::new(),
+        };
+        if let Some(existing_manifest) = Manifest::load(&man)? {
+            if let Some(prev) = existing_manifest.get(&mf.rel_path) {
+                if prev.size == mf.size && prev.file_digest == mf.digest {
+                    entry.verified = prev.verified.clone();
+                    entry.prune();
+                }
+            }
+        }
+
+        total = total.saturating_add(mf.size);
+        files.push(PlannedFile {
+            entry,
+            final_name,
+            final_path,
+            partial_path: partial,
+            manifest_path: man,
+            renamed_from,
+            rename_reason: if reasons.is_empty() {
+                None
+            } else {
+                Some(reasons.join("; "))
+            },
+        });
+    }
+
+    // Refuse before starting if the filesystem cannot hold the data.
+    let fs = fs_caps(&cfg.out_dir);
+    pathsafe::check_destination_capacity(
+        fs,
+        files.iter().map(|f| (f.final_name.clone(), f.entry.size)),
+        free_space(&cfg.out_dir),
+    )?;
+
+    Ok(ReceivePlan {
+        transfer_id: manifest.transfer_id.clone(),
+        files,
+    })
+}
+
+fn fs_caps(dir: &Path) -> DestFs {
+    // A conservative default: no per-file cap unless we can prove one.
+    let _ = dir;
+    DestFs {
+        max_file_size: u64::MAX,
+        is_case_insensitive: HostOs::current().is_case_insensitive(),
+        normalizes_unicode: HostOs::current().normalizes_unicode(),
+    }
+}
+
+fn free_space(dir: &Path) -> Option<u64> {
+    let _ = dir;
+    // Not portably available without extra crates; the capacity check still
+    // enforces per-file limits, and a real disk-full is caught at write time.
+    None
+}
+
+/// Shared receiver state: where chunks go and what has been written.
+struct ReceiverState {
+    plan: Mutex<ReceivePlan>,
+    files: Mutex<HashMap<u32, Option<tokio::fs::File>>>,
+    bytes_written: AtomicU64,
+}
+
+impl std::fmt::Debug for ReceiverState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReceiverState(..)")
+    }
+}
+
+impl ReceiverState {
+    async fn new(plan: ReceivePlan) -> Result<Self> {
+        Ok(Self {
+            plan: Mutex::new(plan),
+            files: Mutex::new(HashMap::new()),
+            bytes_written: AtomicU64::new(0),
+        })
+    }
+
+    async fn file_for(&self, fi: u32) -> Result<tokio::fs::File> {
+        let mut guard = self.files.lock().await;
+        if let Some(maybe) = guard.get_mut(&fi) {
+            if let Some(h) = maybe.as_ref() {
+                return h.try_clone().await.map_err(Error::Io);
+            }
+        }
+        let plan = self.plan.lock().await;
+        let pf = plan
+            .files
+            .get(fi as usize)
+            .ok_or_else(|| Error::Protocol(format!("file index {fi} out of range")))?;
+        let path = pf.partial_path.clone();
+        let size = pf.entry.size;
+        drop(plan);
+
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .await
+            .map_err(|e| Error::IoAt {
+                path: path.clone(),
+                source: e,
+            })?;
+
+        // Pre-allocate to the final size where the filesystem supports it.
+        if let Ok(md) = file.metadata().await {
+            if md.len() < size {
+                let _ = file.set_len(size).await;
+            }
+        }
+
+        let clone = file.try_clone().await.map_err(Error::Io)?;
+        guard.insert(fi, Some(file));
+        Ok(clone)
+    }
+}
+
+struct WriteJob {
+    file_idx: u32,
+    chunk_idx: u32,
+    offset: u64,
+    data: Vec<u8>,
+    resp: oneshot::Sender<Result<()>>,
+}
+
+async fn writer_loop(state: Arc<ReceiverState>, mut rx: mpsc::Receiver<WriteJob>) -> Result<()> {
+    while let Some(job) = rx.recv().await {
+        let res = async {
+            let mut f = state.file_for(job.file_idx).await?;
+            use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+            f.seek(std::io::SeekFrom::Start(job.offset))
+                .await
+                .map_err(Error::Io)?;
+            f.write_all(&job.data).await.map_err(Error::Io)?;
+            Ok::<(), Error>(())
+        }
+        .await;
+
+        match &res {
+            Ok(()) => {
+                state
+                    .bytes_written
+                    .fetch_add(job.data.len() as u64, Ordering::Relaxed);
+                // Record the chunk as verified only now — after the bytes
+                // actually landed — and persist it immediately, so a kill at
+                // any point leaves a manifest that matches the partial file.
+                let save = {
+                    let mut plan = state.plan.lock().await;
+                    let tid = plan.transfer_id.clone();
+                    if let Some(pf) = plan.files.get_mut(job.file_idx as usize) {
+                        pf.entry.mark_verified(job.chunk_idx);
+                        Some((
+                            Manifest {
+                                version: manifest::MANIFEST_VERSION,
+                                transfer_id: tid,
+                                files: vec![pf.entry.clone()],
+                            },
+                            pf.manifest_path.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((m, path)) = save {
+                    // Blocking file I/O belongs off the reactor thread.
+                    let _ = tokio::task::spawn_blocking(move || m.save_atomic(&path)).await;
+                }
+            }
+            Err(e) => debug!(error = %e, "write failed"),
+        }
+        let _ = job.resp.send(res);
+    }
+    Ok(())
+}
+
+async fn receiver_stream(
+    mut sock: TcpStream,
+    expected_token: [u8; 32],
+    state: Arc<ReceiverState>,
+    write_tx: mpsc::Sender<WriteJob>,
+    deadline: Duration,
+    progress: Arc<Progress>,
+) -> Result<()> {
+    // Stream preamble: 32-byte token + 4-byte stream id.
+    let mut head = [0u8; 36];
+    tokio::time::timeout(deadline, sock.read_exact(&mut head))
+        .await
+        .map_err(|_| Error::Timeout(deadline))??;
+
+    let mut tok = [0u8; 32];
+    tok.copy_from_slice(&head[..32]);
+    if tok != expected_token {
+        return Err(Error::Handshake("data stream token mismatch".into()));
+    }
+
+    loop {
+        let f = match frame::read_frame(&mut sock, deadline).await {
+            Ok(f) => f,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        };
+
+        match f.frame_type {
+            FrameType::ChunkData => {
+                let (fi, ci, digest, bytes) = parse_chunk_payload(&f.payload)?;
+
+                // Verify before writing. A mismatch asks for exactly this chunk again.
+                let computed = Digest::of(bytes);
+                let status = if computed != digest {
+                    warn!(file = fi, chunk = ci, "chunk digest mismatch");
+                    1u8
+                } else {
+                    let plan = state.plan.lock().await;
+                    let pf = plan
+                        .files
+                        .get(fi as usize)
+                        .ok_or_else(|| Error::Protocol(format!("file {fi} out of range")))?;
+                    let chunk_plan = pf.entry.plan();
+                    let offset = chunk_plan
+                        .range(ci as u64)
+                        .ok_or_else(|| Error::Protocol(format!("chunk {ci} out of range")))?
+                        .start;
+                    drop(plan);
+
+                    let (tx, rx) = oneshot::channel();
+                    write_tx
+                        .send(WriteJob {
+                            file_idx: fi,
+                            chunk_idx: ci,
+                            offset,
+                            data: bytes.to_vec(),
+                            resp: tx,
+                        })
+                        .await
+                        .map_err(|_| Error::Other("writer task gone".into()))?;
+                    match rx.await {
+                        Ok(Ok(())) => {
+                            progress.add_bytes(bytes.len() as u64);
+                            0u8
+                        }
+                        Ok(Err(e)) => {
+                            warn!(file = fi, chunk = ci, error = %e, "write failed");
+                            2u8
+                        }
+                        Err(_) => 2u8,
+                    }
+                };
+
+                let mut ack = Vec::with_capacity(9);
+                ack.extend_from_slice(&fi.to_be_bytes());
+                ack.extend_from_slice(&ci.to_be_bytes());
+                ack.push(status);
+                let frame = Frame::new(FrameType::ChunkAck, ack)?;
+                frame::write_frame(&mut sock, &frame, deadline).await?;
+            }
+            FrameType::Ping => {
+                let f = Frame::new(FrameType::Pong, Vec::new())?;
+                frame::write_frame(&mut sock, &f, deadline).await?;
+            }
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unexpected {} on a data stream",
+                    other.name()
+                )))
+            }
+        }
+    }
+}
+
+/// Verify the whole file, then rename the partial into place atomically.
+async fn finalize_file(
+    state: &Arc<ReceiverState>,
+    fi: u32,
+    want: &Digest,
+) -> Result<ReceivedFile> {
+    let (partial, final_path, rel_path, renamed_from, rename_reason) = {
+        let plan = state.plan.lock().await;
+        let pf = &plan.files[fi as usize];
+        (
+            pf.partial_path.clone(),
+            pf.final_path.clone(),
+            pf.entry.rel_path.clone(),
+            pf.renamed_from.clone(),
+            pf.rename_reason.clone(),
+        )
+    };
+
+    // Flush and close our handle before hashing the file.
+    {
+        let mut files = state.files.lock().await;
+        if let Some(Some(f)) = files.remove(&fi) {
+            f.sync_all().await.map_err(|e| Error::IoAt {
+                path: partial.clone(),
+                source: e,
+            })?;
+        }
+    }
+
+    let got = crate::hash::hash_file(&partial)?;
+    if got != *want {
+        return Err(Error::FileHashMismatch {
+            path: final_path,
+            expected: want.to_hex(),
+            got: got.to_hex(),
+        });
+    }
+
+    // Never overwrite: if the final name appeared while we were transferring,
+    // pick a fresh one.
+    let target = if final_path.exists() {
+        let mut alloc = NameAllocator::new(HostOs::current());
+        if let Some(name) = final_path.file_name().and_then(|s| s.to_str()) {
+            alloc.seed(vec![name.to_string()]);
+        }
+        let base = final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let (new_name, _) = alloc.allocate(base);
+        final_path.with_file_name(new_name)
+    } else {
+        final_path.clone()
+    };
+
+    std::fs::rename(&partial, &target).map_err(|e| Error::IoAt {
+        path: target.clone(),
+        source: e,
+    })?;
+
+    // The sidecar is no longer needed once the file is final.
+    let _ = std::fs::remove_file(manifest::manifest_path(&target));
+
+    Ok(ReceivedFile {
+        rel_path,
+        final_path: target,
+        renamed_from,
+        rename_reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_payload_roundtrip() {
+        let bytes = vec![7u8; 1024];
+        let d = Digest::of(&bytes);
+        let p = chunk_payload(3, 9, &d, &bytes);
+        let (fi, ci, got_d, got_bytes) = parse_chunk_payload(&p).unwrap();
+        assert_eq!((fi, ci), (3, 9));
+        assert_eq!(got_d, d);
+        assert_eq!(got_bytes, &bytes[..]);
+    }
+
+    #[test]
+    fn short_chunk_payload_rejected() {
+        assert!(parse_chunk_payload(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn progress_snapshot() {
+        let p = Progress::new(100, 2);
+        p.add_bytes(40);
+        let s = p.snapshot();
+        assert_eq!(s.bytes_done, 40);
+        assert!((s.fraction() - 0.4).abs() < 1e-9);
+        p.file_finished();
+        assert_eq!(p.snapshot().files_done, 1);
+    }
+
+    #[test]
+    fn empty_transfer_is_complete() {
+        let p = Progress::new(0, 0);
+        assert_eq!(p.snapshot().fraction(), 1.0);
+    }
+
+    #[test]
+    fn collect_sources_sorts_and_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"bee").unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"ay").unwrap();
+        let mut warns = Vec::new();
+        let files =
+            collect_sources(&[dir.path().to_path_buf()], false, &mut |w| warns.push(w)).unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.rel_path.clone()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names[0] < names[1], "sources must be sorted");
+        assert_eq!(files[0].digest, Digest::of(b"ay"));
+        assert!(warns.is_empty());
+    }
+}

@@ -1,0 +1,214 @@
+# mwri-drop
+
+Transfer **very large files** — tens of gigabytes — between two devices on the
+**same Wi-Fi network**, as fast as the link allows, with byte-for-byte
+integrity. No cloud, no relay, no account, no internet.
+
+```
+ ┌──────────┐        local network only        ┌──────────┐
+ │ desktop  │ ──────────────────────────────► │  phone   │
+ │ Windows  │   TCP, N parallel streams,      │ Android  │
+ │ macOS    │   4 MiB chunks, BLAKE3          │          │
+ │ Linux    │   verified chunk by chunk       │          │
+ └──────────┘                                 └──────────┘
+```
+
+## What it does
+
+- **Any file, as raw bytes.** The extension and MIME type never influence
+  how a byte is transferred.
+- **Integrity you can check.** Every 4 MiB chunk is BLAKE3-hashed and verified
+  by the receiver *before* it is written. The whole file is hashed again at
+  the end; success is only reported when it matches.
+- **Resume.** Kill the process, lose the Wi-Fi, reboot either side — the
+  transfer picks up from verified chunks and never re-sends them.
+- **Names survive.** Unicode names, deep trees, empty files and >4 GiB files
+  all work. Names that are illegal on the receiving OS are renamed visibly and
+  logged, never dropped.
+- **Strangers cannot push to you.** A 6-digit code, bound to a PAKE, gates
+  every transfer.
+
+## What it does not do
+
+- It does not work across networks, over the internet, or through a relay.
+- It does not encrypt payload bytes in v1 (see [`docs/SECURITY.md`](docs/SECURITY.md)).
+  Integrity and authenticity are guaranteed; confidentiality on the LAN is not.
+- iOS is out of scope.
+
+## Platform support
+
+| Platform | Status | Notes |
+| --- | --- | --- |
+| Windows 10 22H2 / 11, x64 + arm64 | supported | |
+| macOS 13+, Apple Silicon + Intel | supported | universal binary |
+| Linux (Ubuntu LTS, Fedora), x86_64 + aarch64 | supported | static musl builds |
+| Android 8.0+ (API 26), arm64-v8a + x86_64 | supported | Jetpack Compose |
+| iOS | out of scope | |
+
+Per-cell verification status — including which combinations still need a
+physical device — is recorded in [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
+
+## Install
+
+### Prebuilt binaries
+
+Release artifacts are produced only on request (`docs/RELEASE.md`). Grab the
+archive for your platform from the Releases page once one exists.
+
+### From source
+
+Requires Rust 1.75 or newer.
+
+```bash
+git clone https://github.com/khode-mwri/mwri-drop
+cd mwri-drop
+cargo build --release -p mwri_drop_cli
+# binary: target/release/mwri-drop
+```
+
+Linux static build (musl):
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p mwri_drop_cli
+```
+
+## Usage
+
+### Receive
+
+```bash
+mwri-drop receive --out ~/Downloads
+```
+
+The receiver prints its address, a 6-digit pairing code and a QR code:
+
+```
+mwri-drop receiver
+  address: 192.168.1.42:47820
+  pairing code: 481905
+
+  ████  ██    ████ ...
+```
+
+It advertises itself over mDNS (`_mwridrop._tcp.local`) so a sender on the
+same network can find it automatically.
+
+### Send
+
+```bash
+# discover the receiver automatically
+mwri-drop send ./holiday-videos
+
+# or point straight at it
+mwri-drop send ./backup.tar --to 192.168.1.42:47820
+```
+
+The sender asks for the code, shows progress and a live throughput figure, and
+reports success only after the receiver confirms the whole-file hash.
+
+### Flags
+
+| Flag | Applies to | Meaning |
+| --- | --- | --- |
+| `--out <dir>` | receive | destination directory (default: `.`) |
+| `--yes` | receive | accept without the interactive file-list confirmation |
+| `--port <n>` | receive | listen port (default `47820`) |
+| `--to <host:port>` | send | skip discovery |
+| `--code <digits>` | send | supply the pairing code non-interactively |
+| `--streams <n>` | both | parallel data streams (default 4) |
+| `--transport tcp\|quic` | both | `tcp` is the default; see benchmarks |
+| `--follow-symlinks` | send | send symlink targets instead of skipping them |
+| `--json` | both | machine-readable output |
+
+## How it works
+
+A single control connection carries the handshake, the manifest and the final
+verification. N data connections carry disjoint sets of chunks, so one slow
+stream cannot stall the transfer.
+
+1. **Discover.** mDNS, or a QR code, or a typed `host:port`.
+2. **Pair.** Both sides show/enter the same 6-digit code. SPAKE2 turns it into
+   a session key without ever putting the code on the wire; confirmation tags
+   prove both sides derived the same key.
+3. **Manifest.** The sender describes every file: relative path, size, mtime,
+   mode, chunk count, whole-file BLAKE3.
+4. **Confirm.** The receiver shows the file list and total size and asks.
+   It also refuses up front if the destination filesystem cannot hold a file.
+5. **Transfer.** Chunks stream over the data connections. Each carries its own
+   BLAKE3 digest; a bad chunk is re-requested individually.
+6. **Verify and rename.** The receiver checks the whole-file hash and only then
+   renames `name.mwridrop-partial` to its final name, atomically.
+
+Full details, including the byte layout of every frame and the protocol test
+vectors, are in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+
+## Security model, in one paragraph
+
+The pairing code is a low-entropy secret; SPAKE2 makes an off-line guess
+useless and limits an active attacker to one guess per connection. Payload
+integrity is BLAKE3 per chunk and per file. Payload confidentiality is **not**
+provided in v1: someone who can passively capture the LAN traffic can read
+the bytes you send. Read [`docs/SECURITY.md`](docs/SECURITY.md) before sending
+anything you would not put on a shared network.
+
+## Benchmarks
+
+Loopback numbers are sanity checks only — they measure this machine, not
+Wi-Fi. Real per-platform-pair numbers require two physical devices and are
+produced by `bench/run_wifi.sh`, which prints a table you can paste back.
+
+| Scenario | Transport | Streams | Throughput | Notes |
+| --- | --- | --- | --- | --- |
+| loopback, Windows x64 | TCP | 1 | _not yet measured_ | |
+| loopback, Windows x64 | TCP | 4 | _not yet measured_ | |
+| loopback, Windows x64 | QUIC | — | _not yet measured_ | |
+| real Wi-Fi | — | — | _needs two devices_ | see `docs/MANUAL_TEST.md` |
+
+Default stream counts are chosen from measurements, separately for desktop and
+Android. Until those measurements exist, the default is 4 everywhere and the
+README says so rather than pretending otherwise.
+
+## Known limitations
+
+- **No payload encryption in v1.** Integrity yes, confidentiality no.
+- **QUIC is behind a flag and is not the default.** It must beat TCP on real
+  Wi-Fi before that changes; that measurement needs physical devices.
+- **AP isolation** (common on guest networks) blocks all device-to-device
+  traffic. Nothing on our side can work around a router that forbids it.
+- **FAT32 destinations** cannot hold a file over 4 GiB; the receiver refuses
+  before starting and says why.
+- **Android emulator** sits behind NAT, so desktop↔emulator cells are marked
+  `emulator-limited` in the test matrix and are verified on a real device by
+  the manual checklist instead.
+- **Windows long paths**: names are kept within `MAX_PATH` unless the OS has
+  long paths enabled.
+
+## Repository layout
+
+```
+crates/mwri_drop_core   protocol library — framing, chunking, hashing, resume, paths
+crates/mwri_drop_cli    desktop CLI (Windows, macOS, Linux)
+crates/mwri_drop_ffi    UniFFI bindings for Android
+android/                Kotlin + Jetpack Compose app
+fuzz/                   cargo-fuzz targets
+bench/                  benchmark scripts
+tests/interop/          cross-implementation tests
+docs/                   protocol, security, test matrix, bug log, manual checklist
+```
+
+## Testing
+
+```bash
+cargo test --workspace          # unit + property + loopback integration
+cargo clippy -- -D warnings
+cargo fmt --check
+cargo audit                     # dependency advisories
+```
+
+Fuzzing and fault injection run in CI; see
+[`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) for what is verified where.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

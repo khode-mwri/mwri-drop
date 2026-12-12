@@ -1,0 +1,56 @@
+# ---- Rust ----
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock.orig
+# Keep Cargo.lock for the binaries (workspace has bins): do not ignore it.
+!Cargo.lock
+
+# ---- Build / bench artifacts ----
+/bench/data/
+/bench/results/
+*.mwridrop-partial
+*.mwridrop-manifest.json
+
+# ---- Fuzz ----
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+**/corpus/**/*.bin
+
+# ---- Android / Gradle ----
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/captures/
+*.iml
+*.hprof
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+
+# ---- JNI / generated bindings ----
+android/app/src/main/jniLibs/
+crates/mwri_drop_ffi/src/generated/
+crates/mwri_drop_ffi/target/
+
+# ---- Editors / OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Secrets (never commit) ----
+.env
+.env.*
+*.pem
+*.key
+*.crt
+secrets/

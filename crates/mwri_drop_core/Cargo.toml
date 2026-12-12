@@ -1,0 +1,38 @@
+[package]
+name = "mwri_drop_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Protocol core for mwri-drop: versioned framing, chunking, BLAKE3 integrity, resume, path safety."
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+tracing.workspace = true
+hex.workspace = true
+tokio.workspace = true
+mdns-sd.workspace = true
+qrcode.workspace = true
+spake2 = "0.4"
+unicode-normalization = "0.1"
+socket2 = "0.5"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+proptest = "1.4"
+tempfile = "3.10"
+sha2 = "0.10"

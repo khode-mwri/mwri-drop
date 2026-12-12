@@ -1,0 +1,28 @@
+[package]
+name = "mwri_drop_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Desktop CLI for mwri-drop: send and receive very large files over the local network."
+
+[[bin]]
+name = "mwri-drop"
+path = "src/main.rs"
+
+[dependencies]
+mwri_drop_core = { path = "../mwri_drop_core" }
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+qrcode.workspace = true
+mdns-sd.workspace = true
+rand.workspace = true
+local-ip-address = "0.6"
+
+[dev-dependencies]
+tempfile = "3.10"
