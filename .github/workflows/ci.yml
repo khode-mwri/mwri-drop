@@ -161,6 +161,14 @@ jobs:
             --library target/aarch64-linux-android/release/libmwri_drop_ffi.so \
             --language kotlin \
             --out-dir android/app/src/main/java
+          find android/app/src/main/java/uniffi -name '*.kt' -print
+
+      # Uploaded unconditionally: when the Kotlin build breaks, the first thing
+      # anyone needs is the exact API the core generated.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-kotlin-bindings
+          path: android/app/src/main/java/uniffi/**
 
       - uses: gradle/actions/setup-gradle@v4
 

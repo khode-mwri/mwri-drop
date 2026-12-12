@@ -219,6 +219,47 @@ expresses the invariant instead of a timing-dependent shortcut.
 
 ---
 
+## BUG-008 — Fuzzer found a decoder that accepted a foreign major version
+
+**Area:** framing / fuzz target
+**Debug pass:** 4 (first run with fuzzing actually enabled)
+**Severity:** high — the decoder and encoder disagreed about what a frame is
+
+**Symptom.** `libFuzzer: deadly signal` after 10 minutes, with a 16-byte crashing
+input preserved as an artifact:
+
+```
+4D 57 52 44 6A 4A 01 00 00 00 00 00 11 54 65 EC
+```
+
+**Analysis.** That is one complete header: valid magic, valid CRC, zero flags,
+frame type `HELLO`, zero-length payload — and **major version 27210**.
+
+`Frame::from_bytes` validated magic, CRC, flags, type and length, but not the
+version. So it returned `Ok(Frame { HELLO, [] })` for a frame that explicitly
+claims to speak a different protocol. Re-encoding stamps the *current* major
+(1), so the round-trip assertion fired and aborted the process.
+
+This is BUG-001's shape again: the decoder and the encoder disagreeing. Here
+the disagreement was about identity rather than size.
+
+**Root cause.** `decode_header` validates *structure*; `read_frame` then calls
+`check_version`; `from_bytes` — the in-memory path used by tests and tooling —
+did neither. Two entry points, one rule, enforced in only one of them.
+
+**Fix.** `Frame::from_bytes` now calls `check_version` too, so there is exactly
+one definition of "this is a v1 frame" and both paths apply it. The fuzz target
+gained a comment explaining why the round-trip assertion is now valid.
+
+**Regression test.** `foreign_major_version_rejected_before_reencoding`, which
+uses the exact 16 bytes the fuzzer produced.
+
+**Note.** The crash was in the assertion, not a memory-safety bug — but it was
+a genuine protocol-correctness bug that the assertion exposed. That is the
+whole point of running the fuzzer rather than trusting that the paths agree.
+
+---
+
 ## Known limitations carried forward
 
 Not bugs, but things a reader should not have to discover by surprise:

@@ -34,6 +34,12 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Full-frame path.
+    //
+    // Round-tripping is only a valid assertion because `from_bytes` rejects a
+    // header whose major version is not ours: re-encoding always stamps the
+    // current major, so accepting a foreign one would make the assertion lie.
+    // The fuzzer found exactly that (a header with major 27210) before the
+    // decoder was tightened.
     if let Ok(frame) = Frame::from_bytes(data) {
         let re = frame.to_bytes().expect("a decoded frame must re-encode");
         assert_eq!(re, data, "round-trip changed the bytes");

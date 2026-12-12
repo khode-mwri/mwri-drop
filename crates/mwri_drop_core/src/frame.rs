@@ -167,6 +167,12 @@ impl Frame {
     }
 
     /// Decode a frame that is expected to occupy exactly `bytes`.
+    ///
+    /// A frame carrying a foreign major version is rejected here for the same
+    /// reason `read_frame` rejects it: it is not a v1 frame, so treating it as
+    /// one would mean re-encoding it into something it never was. (Found by the
+    /// `frame_parser` fuzz target: a header with major 27210 decoded, then
+    /// re-encoded as major 1, and the round-trip assertion caught the lie.)
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER_LEN {
             return Err(Error::Protocol(format!(
@@ -178,6 +184,7 @@ impl Frame {
         let mut hbuf = [0u8; HEADER_LEN];
         hbuf.copy_from_slice(&bytes[..HEADER_LEN]);
         let (hdr, _) = decode_header(&hbuf)?;
+        check_version(hdr.proto_major)?;
         let want = HEADER_LEN + hdr.payload_len as usize;
         if bytes.len() != want {
             return Err(Error::Protocol(format!(
@@ -384,6 +391,25 @@ mod tests {
             decode_header(&h2),
             Err(Error::UnknownFrameType(0xEE))
         ));
+    }
+
+    #[test]
+    fn foreign_major_version_rejected_before_reencoding() {
+        // Regression for a crash the `frame_parser` fuzz target found: this
+        // 16-byte header has a valid CRC, magic, flags and length, but major
+        // version 27210. It used to decode, then re-encode as major 1, so the
+        // round-trip assertion fired. It must now be rejected outright.
+        let bytes: [u8; 16] = [
+            0x4D, 0x57, 0x52, 0x44, 0x6A, 0x4A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x54,
+            0x65, 0xEC,
+        ];
+        match Frame::from_bytes(&bytes) {
+            Err(Error::UnsupportedVersion { peer, supported }) => {
+                assert_eq!(peer, 27210);
+                assert_eq!(supported, PROTO_MAJOR);
+            }
+            other => panic!("expected UnsupportedVersion, got {other:?}"),
+        }
     }
 
     #[test]

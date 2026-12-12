@@ -79,8 +79,15 @@ dependencies {
     // UniFFI runtime: the generated bindings depend on it.
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
+    // UniFFI generates `suspend fun` for the async FFI functions, so the
+    // generated file needs coroutines to compile at all. Without this the
+    // whole binding file fails and every core symbol becomes an error type.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.0.21")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
