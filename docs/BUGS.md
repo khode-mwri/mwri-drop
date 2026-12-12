@@ -281,15 +281,19 @@ which Kotlin reports when a referenced class failed to compile. So the
 generated file itself was not compiling, and the `by lazy` error was a cascade,
 not a separate problem.
 
-**Root cause.** UniFFI generates `suspend fun` for `#[uniffi::export] async fn`.
-Those need `kotlinx.coroutines`, which the app did not declare. The generated
-source therefore failed to parse, and everything it defines became unresolvable.
+**Root cause.** The generator ran, reported success, and wrote **nothing**:
+its `--out-dir` was a directory that did not exist yet, and `uniffi-bindgen`
+does not create it. With no bindings, every core symbol resolved to
+`ERROR CLASS`, which is exactly what both reported errors said.
 
-**Fix.** Added `kotlinx-coroutines-core` and `-android`, plus an unconditional
-CI upload of the generated bindings so any future breakage is diagnosed from
-the real generated API instead of from guesses about it. Also pinned the
-`streams` argument to `toUShort()` rather than relying on unsigned-literal
-inference.
+The coroutines dependency added in the previous commit was a plausible but
+*wrong* diagnosis: it is genuinely needed for `suspend fun`, but it was not
+what was breaking this build. The generated-file-missing evidence only became
+visible after the step was changed to print what it produced.
+
+**Fix.** `mkdir -p` before generating, plus a hard assertion that at least one
+`.kt` file appeared under `uniffi/`, so a silent no-op can never masquerade as
+a successful generation again.
 
 **Lesson recorded.** The first CI failure was a *task ordering* problem
 (aapt before Kotlin), so it hid the compile error entirely. CI now surfaces
