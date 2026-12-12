@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!--
+        The UniFFI-generated bindings (src/main/java/uniffi/**) reference
+        java.lang.ref.Cleaner, which only exists from API 33.
+
+        The generated code already handles that correctly at runtime: it probes
+        with Class.forName("java.lang.ref.Cleaner") and falls back to a
+        JNA-based cleaner on older devices. Lint's [NewApi] check is purely
+        static, so it cannot see through the reflection and reports the guarded
+        call as unguarded.
+
+        The ignore is scoped to the generated path on purpose. Disabling NewApi
+        project-wide would have hidden a real one: MediaStore.Downloads is also
+        API 29+, and that genuinely was unguarded until it was annotated.
+    -->
+    <issue id="NewApi">
+        <ignore path="**/uniffi/**" />
+    </issue>
+</lint>

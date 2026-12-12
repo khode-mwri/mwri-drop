@@ -56,6 +56,9 @@ android {
     lint {
         warningsAsErrors = false
         abortOnError = true
+        // Scoped rules live in lint.xml; see the comment there for why the
+        // generated bindings get a NewApi exception and our own code does not.
+        lintConfig = file("lint.xml")
     }
 
     testOptions {
