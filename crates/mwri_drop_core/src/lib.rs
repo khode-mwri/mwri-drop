@@ -27,6 +27,7 @@ pub mod handshake;
 pub mod hash;
 pub mod manifest;
 pub mod pathsafe;
+pub mod quic;
 pub mod transfer;
 pub mod vectors;
 

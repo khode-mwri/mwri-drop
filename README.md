@@ -117,7 +117,7 @@ reports success only after the receiver confirms the whole-file hash.
 | `--to <host:port>` | send | skip discovery |
 | `--code <digits>` | send | supply the pairing code non-interactively |
 | `--streams <n>` | both | parallel data streams (default 4) |
-| `--transport tcp\|quic` | both | `tcp` is the default; see benchmarks |
+| `--transport tcp\|quic` | both | `tcp` is the default; QUIC works and is benchmarked, see below |
 | `--follow-symlinks` | send | send symlink targets instead of skipping them |
 | `--json` | both | machine-readable output |
 
@@ -176,8 +176,9 @@ numbers. Full detail in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 ## Known limitations
 
 - **No payload encryption in v1.** Integrity yes, confidentiality no.
-- **QUIC is behind a flag and is not the default.** It must beat TCP on real
-  Wi-Fi before that changes; that measurement needs physical devices.
+- **QUIC is behind a flag and is not the default.** It works and is tested,
+  but measured 88.6 MB/s against TCP's 199.1 on loopback, so it has to earn
+  default status on real Wi-Fi before that changes.
 - **AP isolation** (common on guest networks) blocks all device-to-device
   traffic. Nothing on our side can work around a router that forbids it.
 - **FAT32 destinations** cannot hold a file over 4 GiB; the receiver refuses

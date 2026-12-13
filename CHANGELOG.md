@@ -30,6 +30,10 @@ version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 - CI for Windows, macOS (Intel + Apple Silicon), Linux (Ubuntu, Fedora,
   x86_64 + aarch64, static musl), Android, plus fuzz, fault injection,
   sanitizers, Miri, `cargo audit` and `cargo deny`.
+- QUIC transport (`--transport quic`) over `quinn`: the same frames on
+  bidirectional streams, self-signed ephemeral certificate, and the pairing code
+  doing the authenticating because there is no PKI on a LAN. Measured 88.6 MB/s
+  against TCP's 199.1 on loopback, so it stays behind the flag.
 - Benchmarks: data generation, loopback sanity checks, and a real-Wi-Fi script
   that prints a table to paste back.
 - Large-input tests: a file just over 4 GiB (verified byte-for-byte at
@@ -43,8 +47,8 @@ version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
 ### Known gaps
 
-- QUIC (`--transport quic`) parses but is not implemented; it has not been
-  benchmarked on real Wi-Fi and must not become the default until it is.
+- Zero-copy paths (`sendfile`, `TransmitFile`) are not implemented; buffered
+  reads are used everywhere, including desktop.
 - Zero-copy paths (`sendfile`, `TransmitFile`) are not implemented; buffered
   reads are used everywhere, including desktop.
 - The Android app has not been built or run in the development environment

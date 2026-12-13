@@ -20,6 +20,9 @@ qrcode.workspace = true
 spake2 = "0.4"
 unicode-normalization = "0.1"
 socket2 = "0.5"
+quinn.workspace = true
+rcgen = "0.13"
+rustls = "0.23"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

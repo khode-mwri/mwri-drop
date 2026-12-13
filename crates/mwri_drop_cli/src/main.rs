@@ -134,9 +134,6 @@ fn main() -> ExitCode {
 
 async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
     let transport = parse_transport(&args.common.transport).map_err(Error::Other)?;
-    if transport == Transport::Quic {
-        eprintln!("note: QUIC receive is not enabled in this build; using TCP");
-    }
 
     let out_dir = args.out.unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&out_dir).map_err(|e| Error::IoAt {
@@ -146,19 +143,33 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
 
     let code = PairingCode::generate();
 
-    let listener = TcpListener::bind(SocketAddr::new(
-        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        args.port,
-    ))
-    .await
-    .map_err(|e| {
-        Error::Other(format!(
-            "cannot listen on port {}: {e}\n\
-                 Another mwri-drop may already be running, or the port is taken.",
-            args.port
-        ))
-    })?;
-    let bound_port = listener.local_addr().map_err(Error::Io)?.port();
+    // Both transports bind first so the advertised address is real before the
+    // user is shown a code they might read out to someone.
+    let bind_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), args.port);
+    let (tcp_listener, quic_endpoint, bound_port) = match transport {
+        Transport::Tcp => {
+            let l = TcpListener::bind(bind_addr).await.map_err(|e| {
+                Error::Other(format!(
+                    "cannot listen on port {}: {e}\n\
+                     Another mwri-drop may already be running, or the port is taken.",
+                    args.port
+                ))
+            })?;
+            let p = l.local_addr().map_err(Error::Io)?.port();
+            (Some(l), None, p)
+        }
+        Transport::Quic => {
+            let r = mwri_drop_core::quic::bind(bind_addr).map_err(|e| {
+                Error::Other(format!(
+                    "cannot bind QUIC on port {}: {e}\n\
+                     Another mwri-drop may already be running, or the port is taken.",
+                    args.port
+                ))
+            })?;
+            let p = r.local_addr().port();
+            (None, Some(r), p)
+        }
+    };
 
     let advertiser = match discovery::advertise(bound_port, &device_name()) {
         Ok(a) => Some(a),
@@ -198,13 +209,36 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
         host_os: mwri_drop_core::pathsafe::HostOs::current(),
     };
 
-    let report = transfer::receive_on(listener, cfg, Arc::clone(&progress), move |manifest| {
-        if auto_yes {
-            return true;
+    let report = match (tcp_listener, quic_endpoint) {
+        (Some(listener), _) => {
+            transfer::receive_on(listener, cfg, Arc::clone(&progress), move |manifest| {
+                if auto_yes {
+                    return true;
+                }
+                confirm_transfer(manifest, &out_for_confirm, json)
+            })
+            .await?
         }
-        confirm_transfer(manifest, &out_for_confirm, json)
-    })
-    .await?;
+        (_, Some(endpoint)) => {
+            mwri_drop_core::quic::receive_on(
+                endpoint,
+                cfg,
+                Arc::clone(&progress),
+                move |manifest| {
+                    if auto_yes {
+                        return true;
+                    }
+                    confirm_transfer(manifest, &out_for_confirm, json)
+                },
+            )
+            .await?
+        }
+        _ => {
+            return Err(Error::Other(
+                "internal error: no endpoint bound for the chosen transport".into(),
+            ))
+        }
+    };
 
     if let Some(a) = advertiser {
         a.shutdown();
@@ -312,9 +346,6 @@ fn confirm_transfer(
 
 async fn run_send(args: SendArgs) -> Result<(), Error> {
     let transport = parse_transport(&args.common.transport).map_err(Error::Other)?;
-    if transport == Transport::Quic {
-        eprintln!("note: QUIC send is not enabled in this build; using TCP");
-    }
 
     let mut warns: Vec<String> = Vec::new();
     let files =
@@ -363,7 +394,11 @@ async fn run_send(args: SendArgs) -> Result<(), Error> {
     };
 
     let started = std::time::Instant::now();
-    let result = transfer::send_to(addr, files.clone(), cfg, Arc::clone(&progress)).await;
+    let result = if transport == Transport::Quic {
+        mwri_drop_core::quic::send_to(addr, files.clone(), cfg, Arc::clone(&progress)).await
+    } else {
+        transfer::send_to(addr, files.clone(), cfg, Arc::clone(&progress)).await
+    };
 
     if let Some(t) = ticker {
         t.abort();

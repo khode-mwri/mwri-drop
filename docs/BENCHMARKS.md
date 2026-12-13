@@ -29,6 +29,18 @@ Measured 2026-12-12 on:
 | 1 | TCP | 1.21 s | **211.6 MB/s** | SHA-256 match |
 | 4 | TCP | 1.29 s | **199.1 MB/s** | SHA-256 match |
 | 8 | TCP | 1.55 s | **165.5 MB/s** | SHA-256 match |
+| 1 | QUIC | 2.94 s | **87.2 MB/s** | SHA-256 match |
+| 4 | QUIC | 2.89 s | **88.6 MB/s** | SHA-256 match |
+
+QUIC is **2.3× slower than TCP on loopback**, which is why it is not the
+default. That is not a surprise: it pays for TLS record framing, packet
+numbering and per-packet crypto, and a loopback link rewards none of it. A real
+Wi-Fi link with loss might close the gap — that measurement needs two devices
+and is exactly what `bench/run_wifi.sh` produces. Until then, the honest
+statement is "measured worse where we could measure it".
+
+Also note that QUIC's throughput is nearly flat between 1 and 4 streams, which
+suggests the bottleneck is per-packet overhead rather than stream count.
 
 An earlier run with a 20 MiB payload across three files (including a 0-byte
 file and a Persian filename) completed in 0.116 s ≈ 180 MB/s, also

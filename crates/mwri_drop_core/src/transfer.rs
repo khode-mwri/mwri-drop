@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, warn};
@@ -518,24 +518,26 @@ pub struct ReceivedFile {
 }
 
 // --------------------------------------------------------------- helpers
+//
+// These are generic over the stream type on purpose: the control channel works
+// identically over a TCP socket and over a QUIC bidirectional stream, and the
+// handshake must not be written twice.
 
-async fn send_json<T: Serialize>(
-    stream: &mut TcpStream,
-    ty: FrameType,
-    value: &T,
-    deadline: Duration,
-) -> Result<()> {
+async fn send_json<S, T>(stream: &mut S, ty: FrameType, value: &T, deadline: Duration) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+    T: Serialize,
+{
     let payload = serde_json::to_vec(value)
         .map_err(|e| Error::Protocol(format!("serialize {}: {e}", ty.name())))?;
     let f = Frame::new(ty, payload)?;
     frame::write_frame(stream, &f, deadline).await
 }
 
-async fn recv_expect(
-    stream: &mut TcpStream,
-    want: FrameType,
-    deadline: Duration,
-) -> Result<Vec<u8>> {
+async fn recv_expect<S>(stream: &mut S, want: FrameType, deadline: Duration) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
     let f = frame::read_frame(stream, deadline).await?;
     if f.frame_type != want {
         return Err(Error::Protocol(format!(
@@ -606,20 +608,27 @@ fn parse_chunk_payload(payload: &[u8]) -> Result<(u32, u32, Digest, &[u8])> {
 
 // ---------------------------------------------------------------- sender
 
-/// Send `files` to a receiver at `addr`, using `cfg.code` for pairing.
-pub async fn send_to(
-    addr: SocketAddr,
-    files: Vec<SourceFile>,
-    cfg: SendConfig,
-    progress: Arc<Progress>,
-) -> Result<SendReport> {
-    let mut control = tokio::time::timeout(cfg.deadline, TcpStream::connect(addr))
-        .await
-        .map_err(|_| Error::Timeout(cfg.deadline))?
-        .map_err(Error::Io)?;
-    tune_tcp(&control);
+/// What the sender learns from the control channel before any byte moves.
+#[derive(Debug)]
+pub(crate) struct SenderSession {
+    pub(crate) mack: ManifestAckMsg,
+    pub(crate) token: Vec<u8>,
+    pub(crate) work: Vec<(u32, u32)>,
+}
 
-    // ---- handshake ----
+/// Handshake, pairing and manifest exchange over the control channel.
+///
+/// Deliberately generic over the stream: these bytes must be identical over a
+/// TCP socket and over a QUIC bidirectional stream, and writing the handshake
+/// twice is exactly how the two transports would drift apart.
+pub(crate) async fn sender_negotiate<S>(
+    control: &mut S,
+    cfg: &SendConfig,
+    files: &[SourceFile],
+) -> Result<SenderSession>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let hello = HelloMsg {
         protocol: format!("{}.{}", frame::PROTO_MAJOR, frame::PROTO_MINOR),
         app: format!("mwri-drop {}", crate::VERSION),
@@ -627,8 +636,8 @@ pub async fn send_to(
         device_name: cfg.device_name.clone(),
     };
     let hello_bytes = serde_json::to_vec(&hello).map_err(|e| Error::Other(e.to_string()))?;
-    send_json(&mut control, FrameType::Hello, &hello, cfg.deadline).await?;
-    let ack_raw = recv_expect(&mut control, FrameType::HelloAck, cfg.deadline).await?;
+    send_json(control, FrameType::Hello, &hello, cfg.deadline).await?;
+    let ack_raw = recv_expect(control, FrameType::HelloAck, cfg.deadline).await?;
     let ack: HelloAckMsg = serde_json::from_slice(&ack_raw)
         .map_err(|e| Error::Protocol(format!("bad HELLO_ACK: {e}")))?;
     debug!(peer = %ack.device_name, "hello ack");
@@ -636,17 +645,16 @@ pub async fn send_to(
     if ack.code_required {
         let (sender, msg_a) = Sender::begin(&cfg.code, &hello_bytes, &ack_raw)?;
         let f = Frame::new(FrameType::PairBegin, msg_a)?;
-        frame::write_frame(&mut control, &f, cfg.deadline).await?;
+        frame::write_frame(control, &f, cfg.deadline).await?;
 
-        let msg_b = recv_expect(&mut control, FrameType::PairResponse, cfg.deadline).await?;
-        let tag_r = recv_expect(&mut control, FrameType::PairConfirm, cfg.deadline).await?;
+        let msg_b = recv_expect(control, FrameType::PairResponse, cfg.deadline).await?;
+        let tag_r = recv_expect(control, FrameType::PairConfirm, cfg.deadline).await?;
 
         let (_session, tag_s) = sender.finish(&msg_b, &tag_r)?;
         let f = Frame::new(FrameType::PairConfirm, tag_s.to_vec())?;
-        frame::write_frame(&mut control, &f, cfg.deadline).await?;
+        frame::write_frame(control, &f, cfg.deadline).await?;
     }
 
-    // ---- manifest ----
     let transfer_id = hex::encode(rand::random::<[u8; 16]>());
     let manifest = ManifestMsg {
         transfer_id,
@@ -663,9 +671,9 @@ pub async fn send_to(
             })
             .collect(),
     };
-    send_json(&mut control, FrameType::Manifest, &manifest, cfg.deadline).await?;
+    send_json(control, FrameType::Manifest, &manifest, cfg.deadline).await?;
 
-    let ack_raw = recv_expect(&mut control, FrameType::ManifestAck, cfg.deadline).await?;
+    let ack_raw = recv_expect(control, FrameType::ManifestAck, cfg.deadline).await?;
     let mack: ManifestAckMsg = serde_json::from_slice(&ack_raw)
         .map_err(|e| Error::Protocol(format!("bad MANIFEST_ACK: {e}")))?;
     if !mack.accepted {
@@ -701,9 +709,80 @@ pub async fn send_to(
     info!(
         chunks = work.len(),
         streams = mack.streams,
-        "starting chunk transfer"
+        "control channel negotiated"
     );
 
+    Ok(SenderSession { mack, token, work })
+}
+
+/// Announce each whole-file digest and require the receiver to confirm it.
+///
+/// Chunk-level success is never reported as transfer success; this is the step
+/// that decides.
+pub(crate) async fn sender_verify<S>(
+    control: &mut S,
+    cfg: &SendConfig,
+    files: &[SourceFile],
+    progress: &Progress,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for (fi, f) in files.iter().enumerate() {
+        let mut payload = Vec::with_capacity(36);
+        payload.extend_from_slice(&(fi as u32).to_be_bytes());
+        payload.extend_from_slice(&f.digest.0);
+        let frame = Frame::new(FrameType::FileHash, payload)?;
+        frame::write_frame(control, &frame, cfg.deadline).await?;
+
+        let done = recv_expect(control, FrameType::FileDone, cfg.deadline).await?;
+        if done.len() != 5 {
+            return Err(Error::Protocol("FILE_DONE must be 5 bytes".into()));
+        }
+        let got_idx = u32::from_be_bytes([done[0], done[1], done[2], done[3]]);
+        let status = done[4];
+        if got_idx != fi as u32 {
+            return Err(Error::Protocol("FILE_DONE out of order".into()));
+        }
+        if status != 0 {
+            return Err(Error::FileHashMismatch {
+                path: PathBuf::from(&f.rel_path),
+                expected: f.digest.to_hex(),
+                got: "receiver reported mismatch".into(),
+            });
+        }
+        progress.file_finished();
+    }
+
+    send_json(
+        control,
+        FrameType::TransferComplete,
+        &CompleteMsg {
+            ok: true,
+            detail: None,
+        },
+        cfg.deadline,
+    )
+    .await?;
+    let _ = frame::read_frame(control, cfg.deadline).await;
+    Ok(())
+}
+
+/// Send `files` to a receiver at `addr`, using `cfg.code` for pairing.
+pub async fn send_to(
+    addr: SocketAddr,
+    files: Vec<SourceFile>,
+    cfg: SendConfig,
+    progress: Arc<Progress>,
+) -> Result<SendReport> {
+    let mut control = tokio::time::timeout(cfg.deadline, TcpStream::connect(addr))
+        .await
+        .map_err(|_| Error::Timeout(cfg.deadline))?
+        .map_err(Error::Io)?;
+    tune_tcp(&control);
+
+    let session = sender_negotiate(&mut control, &cfg, &files).await?;
+    let SenderSession { mack, token, work } = session;
     // ---- data connections ----
     let data_addr = SocketAddr::new(addr.ip(), mack.data_port);
     let nstreams = mack.streams.max(1);
@@ -739,43 +818,7 @@ pub async fn send_to(
     }
 
     // ---- whole-file verification ----
-    for (fi, f) in files.iter().enumerate() {
-        let mut payload = Vec::with_capacity(36);
-        payload.extend_from_slice(&(fi as u32).to_be_bytes());
-        payload.extend_from_slice(&f.digest.0);
-        let frame = Frame::new(FrameType::FileHash, payload)?;
-        frame::write_frame(&mut control, &frame, cfg.deadline).await?;
-
-        let done = recv_expect(&mut control, FrameType::FileDone, cfg.deadline).await?;
-        if done.len() != 5 {
-            return Err(Error::Protocol("FILE_DONE must be 5 bytes".into()));
-        }
-        let got_idx = u32::from_be_bytes([done[0], done[1], done[2], done[3]]);
-        let status = done[4];
-        if got_idx != fi as u32 {
-            return Err(Error::Protocol("FILE_DONE out of order".into()));
-        }
-        if status != 0 {
-            return Err(Error::FileHashMismatch {
-                path: PathBuf::from(&f.rel_path),
-                expected: f.digest.to_hex(),
-                got: "receiver reported mismatch".into(),
-            });
-        }
-        progress.file_finished();
-    }
-
-    send_json(
-        &mut control,
-        FrameType::TransferComplete,
-        &CompleteMsg {
-            ok: true,
-            detail: None,
-        },
-        cfg.deadline,
-    )
-    .await?;
-    let _ = frame::read_frame(&mut control, cfg.deadline).await;
+    sender_verify(&mut control, &cfg, files.as_slice(), &progress).await?;
 
     Ok(SendReport {
         files: files
@@ -790,6 +833,7 @@ pub async fn send_to(
     })
 }
 
+/// One TCP data connection: connect, then run the stream protocol on it.
 #[allow(clippy::too_many_arguments)]
 async fn sender_stream(
     stream_id: usize,
@@ -807,9 +851,47 @@ async fn sender_stream(
     let mut sock = TcpStream::connect(addr).await.map_err(Error::Io)?;
     tune_tcp(&sock);
 
+    sender_stream_on(
+        &mut sock,
+        stream_id,
+        nstreams,
+        &token,
+        work,
+        files,
+        deadline,
+        progress,
+        sent_counter,
+        interrupt_after_bytes,
+        corrupt_chunk_once,
+    )
+    .await
+}
+
+/// The data-stream protocol, over any bidirectional stream.
+///
+/// Shared by TCP and QUIC on purpose: a chunk is framed identically on both, so
+/// this is where "disjoint chunk sets, verify before ack, retry only the bad
+/// chunk" actually lives.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sender_stream_on<S>(
+    sock: &mut S,
+    stream_id: usize,
+    nstreams: usize,
+    token: &[u8],
+    work: Arc<Vec<(u32, u32)>>,
+    files: Arc<Vec<SourceFile>>,
+    deadline: Duration,
+    progress: Arc<Progress>,
+    sent_counter: Arc<AtomicU64>,
+    interrupt_after_bytes: Option<u64>,
+    corrupt_chunk_once: Option<u32>,
+) -> Result<u64>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Identify this stream to the receiver.
     let mut hello = Vec::with_capacity(36);
-    hello.extend_from_slice(&token);
+    hello.extend_from_slice(token);
     hello.extend_from_slice(&(stream_id as u32).to_be_bytes());
     sock.write_all(&hello).await.map_err(Error::Io)?;
 
@@ -852,14 +934,13 @@ async fn sender_stream(
                 chunk_payload(fi, ci, &digest, &buf)
             };
             let frame = Frame::new(FrameType::ChunkData, payload)?;
-            frame::write_frame(&mut sock, &frame, deadline).await?;
+            frame::write_frame(sock, &frame, deadline).await?;
 
-            let ack = recv_expect(&mut sock, FrameType::ChunkAck, deadline).await?;
+            let ack = recv_expect(sock, FrameType::ChunkAck, deadline).await?;
             if ack.len() != 9 {
                 return Err(Error::Protocol("CHUNK_ACK must be 9 bytes".into()));
             }
-            let status = ack[8];
-            match status {
+            match ack[8] {
                 0 => {
                     sent += len;
                     progress.add_bytes(len);
@@ -896,21 +977,29 @@ async fn sender_stream(
     Ok(sent)
 }
 
-// -------------------------------------------------------------- receiver
+/// What the receiver knows once the control channel has been negotiated.
+pub(crate) struct ReceiverSession {
+    pub(crate) plan: ReceivePlan,
+    pub(crate) token: [u8; 32],
+}
 
-/// Accept one transfer on `listener` and write it under `cfg.out_dir`.
-pub async fn receive_on(
-    listener: TcpListener,
-    cfg: ReceiveConfig,
-    progress: Arc<Progress>,
-    confirm: impl Fn(&ManifestMsg) -> bool + Send + Sync + 'static,
-) -> Result<ReceiveReport> {
-    let (mut control, peer) = listener.accept().await.map_err(Error::Io)?;
-    tune_tcp(&control);
-    info!(%peer, "control connection accepted");
-
-    // ---- handshake ----
-    let hello_raw = recv_expect(&mut control, FrameType::Hello, cfg.deadline).await?;
+/// Receiver half of the control-channel exchange: greet, pair, take the
+/// manifest, ask for consent, plan the destination, acknowledge.
+///
+/// `data_port` is how the sender learns where to open data connections. TCP
+/// announces a real port; QUIC passes 0, because its streams live on the
+/// connection it already has. Everything else is byte-identical, which is the
+/// whole point of keeping this generic.
+pub(crate) async fn receiver_negotiate<S>(
+    control: &mut S,
+    cfg: &ReceiveConfig,
+    confirm: &(impl Fn(&ManifestMsg) -> bool + Send + Sync),
+    data_port: u16,
+) -> Result<ReceiverSession>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let hello_raw = recv_expect(control, FrameType::Hello, cfg.deadline).await?;
     let hello: HelloMsg = serde_json::from_slice(&hello_raw)
         .map_err(|e| Error::Protocol(format!("bad HELLO: {e}")))?;
 
@@ -923,29 +1012,28 @@ pub async fn receive_on(
     };
     let our_hello_bytes =
         serde_json::to_vec(&our_hello).map_err(|e| Error::Other(e.to_string()))?;
-    send_json(&mut control, FrameType::HelloAck, &our_hello, cfg.deadline).await?;
+    send_json(control, FrameType::HelloAck, &our_hello, cfg.deadline).await?;
 
-    let msg_a = recv_expect(&mut control, FrameType::PairBegin, cfg.deadline).await?;
+    let msg_a = recv_expect(control, FrameType::PairBegin, cfg.deadline).await?;
     let (receiver, msg_b) = Receiver::begin(&cfg.code, &msg_a, &hello_raw, &our_hello_bytes)?;
     let f = Frame::new(FrameType::PairResponse, msg_b)?;
-    frame::write_frame(&mut control, &f, cfg.deadline).await?;
+    frame::write_frame(control, &f, cfg.deadline).await?;
 
     let pending = receiver.accept()?;
     let tag_r = pending.tag_r;
     let f = Frame::new(FrameType::PairConfirm, tag_r.to_vec())?;
-    frame::write_frame(&mut control, &f, cfg.deadline).await?;
+    frame::write_frame(control, &f, cfg.deadline).await?;
 
-    let tag_s = recv_expect(&mut control, FrameType::PairConfirm, cfg.deadline).await?;
+    let tag_s = recv_expect(control, FrameType::PairConfirm, cfg.deadline).await?;
     let _session = pending.verify_sender(&tag_s)?;
     info!(sender = %hello.device_name, "pairing confirmed");
 
-    // ---- manifest ----
-    let manifest_raw = recv_expect(&mut control, FrameType::Manifest, cfg.deadline).await?;
+    let manifest_raw = recv_expect(control, FrameType::Manifest, cfg.deadline).await?;
     let manifest: ManifestMsg = serde_json::from_slice(&manifest_raw)
         .map_err(|e| Error::Protocol(format!("bad MANIFEST: {e}")))?;
 
     // Build the destination plan: validate, sanitize, de-collide, check space.
-    let plan = match build_plan(&manifest, &cfg) {
+    let plan = match build_plan(&manifest, cfg) {
         Ok(p) => p,
         Err(e) => {
             let msg = ErrorMsg {
@@ -953,7 +1041,7 @@ pub async fn receive_on(
                 message: e.to_string(),
                 resumable: e.is_resumable(),
             };
-            let _ = send_json(&mut control, FrameType::Error, &msg, cfg.deadline).await;
+            let _ = send_json(control, FrameType::Error, &msg, cfg.deadline).await;
             return Err(e);
         }
     };
@@ -967,23 +1055,12 @@ pub async fn receive_on(
             streams: 0,
             files: Vec::new(),
         };
-        send_json(&mut control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
+        send_json(control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
         return Err(Error::Cancelled);
     }
 
     // Only now, with consent given, may anything touch the destination.
     prepare_destination(&plan, &cfg.out_dir)?;
-
-    // Bind the data listener on the same address family the peer reached us on.
-    let bind_ip: IpAddr = match control.local_addr() {
-        Ok(a) if a.ip().is_unspecified() => peer.ip(),
-        Ok(a) => a.ip(),
-        Err(_) => peer.ip(),
-    };
-    let data_listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
-        .await
-        .map_err(Error::Io)?;
-    let data_port = data_listener.local_addr().map_err(Error::Io)?.port();
 
     let token: [u8; 32] = rand::random();
     let ack = ManifestAckMsg {
@@ -1002,8 +1079,101 @@ pub async fn receive_on(
             })
             .collect(),
     };
-    send_json(&mut control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
+    send_json(control, FrameType::ManifestAck, &ack, cfg.deadline).await?;
     info!(port = data_port, streams = ack.streams, "manifest accepted");
+
+    Ok(ReceiverSession { plan, token })
+}
+
+/// Verify each whole file as the sender announces it, then acknowledge the
+/// transfer as a whole. Generic for the same reason as the sender side.
+pub(crate) async fn receiver_verify<S>(
+    control: &mut S,
+    state: &Arc<ReceiverState>,
+    cfg: &ReceiveConfig,
+) -> Result<Vec<ReceivedFile>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut received = Vec::new();
+    loop {
+        let f = frame::read_frame(control, cfg.deadline).await?;
+        match f.frame_type {
+            FrameType::FileHash => {
+                if f.payload.len() != 36 {
+                    return Err(Error::Protocol("FILE_HASH must be 36 bytes".into()));
+                }
+                let fi =
+                    u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
+                let mut want = [0u8; 32];
+                want.copy_from_slice(&f.payload[4..36]);
+                let want = Digest(want);
+
+                let entry = match finalize_file(state, fi, &want).await {
+                    Ok(e) => e,
+                    Err(e) => {
+                        warn!(file = fi, error = %e, "final verification failed");
+                        return Err(e);
+                    }
+                };
+                received.push(entry);
+
+                let mut done = Vec::with_capacity(5);
+                done.extend_from_slice(&fi.to_be_bytes());
+                done.push(0u8);
+                let frame = Frame::new(FrameType::FileDone, done)?;
+                frame::write_frame(control, &frame, cfg.deadline).await?;
+            }
+            FrameType::TransferComplete => {
+                send_json(
+                    control,
+                    FrameType::TransferComplete,
+                    &CompleteMsg {
+                        ok: true,
+                        detail: None,
+                    },
+                    cfg.deadline,
+                )
+                .await?;
+                break;
+            }
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unexpected {} during verification",
+                    other.name()
+                )))
+            }
+        }
+    }
+    Ok(received)
+}
+
+/// Accept one transfer on `listener` and write it under `cfg.out_dir`.
+pub async fn receive_on(
+    listener: TcpListener,
+    cfg: ReceiveConfig,
+    progress: Arc<Progress>,
+    confirm: impl Fn(&ManifestMsg) -> bool + Send + Sync + 'static,
+) -> Result<ReceiveReport> {
+    let (mut control, peer) = listener.accept().await.map_err(Error::Io)?;
+    tune_tcp(&control);
+    info!(%peer, "control connection accepted");
+
+    // Bind the data listener before negotiating. It is only a socket, and
+    // keeping it out of the negotiation is what lets QUIC - which has no port
+    // of its own - share exactly the same exchange.
+    let bind_ip: IpAddr = match control.local_addr() {
+        Ok(a) if a.ip().is_unspecified() => peer.ip(),
+        Ok(a) => a.ip(),
+        Err(_) => peer.ip(),
+    };
+    let data_listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(Error::Io)?;
+    let data_port = data_listener.local_addr().map_err(Error::Io)?.port();
+
+    let session = receiver_negotiate(&mut control, &cfg, &confirm, data_port).await?;
+    let ReceiverSession { plan, token } = session;
 
     // ---- data phase ----
     let state = Arc::new(ReceiverState::new(plan).await?);
@@ -1011,7 +1181,7 @@ pub async fn receive_on(
     let writer_state = Arc::clone(&state);
     let writer = tokio::spawn(async move { writer_loop(writer_state, write_rx).await });
 
-    let nstreams = ack.streams;
+    let nstreams = cfg.streams.max(1);
     let mut data_tasks = Vec::new();
     for _ in 0..nstreams {
         let (sock, _peer) = tokio::time::timeout(cfg.deadline, data_listener.accept())
@@ -1039,58 +1209,7 @@ pub async fn receive_on(
         .map_err(|e| Error::Other(format!("writer panicked: {e}")))??;
 
     // ---- whole-file verification ----
-    let mut received = Vec::new();
-    loop {
-        let f = frame::read_frame(&mut control, cfg.deadline).await?;
-        match f.frame_type {
-            FrameType::FileHash => {
-                if f.payload.len() != 36 {
-                    return Err(Error::Protocol("FILE_HASH must be 36 bytes".into()));
-                }
-                let fi =
-                    u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
-                let mut want = [0u8; 32];
-                want.copy_from_slice(&f.payload[4..36]);
-                let want = Digest(want);
-
-                let outcome = finalize_file(&state, fi, &want).await;
-                let (status, entry) = match outcome {
-                    Ok(e) => (0u8, e),
-                    Err(e) => {
-                        warn!(file = fi, error = %e, "final verification failed");
-                        return Err(e);
-                    }
-                };
-                received.push(entry);
-
-                let mut done = Vec::with_capacity(5);
-                done.extend_from_slice(&fi.to_be_bytes());
-                done.push(status);
-                let frame = Frame::new(FrameType::FileDone, done)?;
-                frame::write_frame(&mut control, &frame, cfg.deadline).await?;
-            }
-            FrameType::TransferComplete => {
-                send_json(
-                    &mut control,
-                    FrameType::TransferComplete,
-                    &CompleteMsg {
-                        ok: true,
-                        detail: None,
-                    },
-                    cfg.deadline,
-                )
-                .await?;
-                break;
-            }
-            other => {
-                return Err(Error::Protocol(format!(
-                    "unexpected {} during verification",
-                    other.name()
-                )))
-            }
-        }
-    }
-
+    let received = receiver_verify(&mut control, &state, &cfg).await?;
     let bytes_received = state.bytes_written.load(Ordering::Relaxed);
     Ok(ReceiveReport {
         files: received,
@@ -1304,7 +1423,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// Shared receiver state: where chunks go and what has been written.
-struct ReceiverState {
+pub(crate) struct ReceiverState {
     plan: Mutex<ReceivePlan>,
     files: Mutex<HashMap<u32, Option<tokio::fs::File>>>,
     bytes_written: AtomicU64,
@@ -1317,7 +1436,12 @@ impl std::fmt::Debug for ReceiverState {
 }
 
 impl ReceiverState {
-    async fn new(plan: ReceivePlan) -> Result<Self> {
+    /// Total bytes written to disk so far, for the final report.
+    pub(crate) fn bytes_received(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn new(plan: ReceivePlan) -> Result<Self> {
         Ok(Self {
             plan: Mutex::new(plan),
             files: Mutex::new(HashMap::new()),
@@ -1366,7 +1490,7 @@ impl ReceiverState {
     }
 }
 
-struct WriteJob {
+pub(crate) struct WriteJob {
     file_idx: u32,
     chunk_idx: u32,
     offset: u64,
@@ -1374,7 +1498,10 @@ struct WriteJob {
     resp: oneshot::Sender<Result<()>>,
 }
 
-async fn writer_loop(state: Arc<ReceiverState>, mut rx: mpsc::Receiver<WriteJob>) -> Result<()> {
+pub(crate) async fn writer_loop(
+    state: Arc<ReceiverState>,
+    mut rx: mpsc::Receiver<WriteJob>,
+) -> Result<()> {
     while let Some(job) = rx.recv().await {
         let res = async {
             let mut f = state.file_for(job.file_idx).await?;
@@ -1424,14 +1551,20 @@ async fn writer_loop(state: Arc<ReceiverState>, mut rx: mpsc::Receiver<WriteJob>
     Ok(())
 }
 
-async fn receiver_stream(
-    mut sock: TcpStream,
+/// The receiving half of the data-stream protocol, over any bidirectional
+/// stream - the same frames arrive whether they came from a TCP socket or a
+/// QUIC stream.
+pub(crate) async fn receiver_stream<S>(
+    mut sock: S,
     expected_token: [u8; 32],
     state: Arc<ReceiverState>,
     write_tx: mpsc::Sender<WriteJob>,
     deadline: Duration,
     progress: Arc<Progress>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Stream preamble: 32-byte token + 4-byte stream id.
     let mut head = [0u8; 36];
     tokio::time::timeout(deadline, sock.read_exact(&mut head))

@@ -326,7 +326,40 @@ The partial file is renamed to its final name atomically, and only after the
 whole-file hash matched. A crash at any point leaves a resumable state, never
 a file that looks complete but is not.
 
-## 10. Conformance
+## 11. Transports
+
+The protocol above is **transport-independent**. The same frames, the same
+handshake, the same chunk framing and the same verification cross either
+transport; only the plumbing that moves bytes differs.
+
+### 11.1 TCP (default)
+
+One control connection, then N additional TCP connections to the `data_port`
+announced in `MANIFEST_ACK`. Each data connection begins with a 36-byte
+preamble: the 32-byte `data_token` followed by the stream's `u32` id.
+
+### 11.2 QUIC (`--transport quic`)
+
+One QUIC connection carries everything:
+
+* the **first** bidirectional stream the client opens is the control channel;
+* the next N bidirectional streams carry the same 36-byte preamble and then the
+  same chunk frames.
+
+`MANIFEST_ACK.data_port` is `0` on QUIC, because the streams live on a
+connection that already exists. A sender **must** ignore that field when it is
+using QUIC and read `streams` instead.
+
+The QUIC connection is authenticated by TLS with an **ephemeral self-signed
+certificate**, and the client does not verify it. This is safe *only* because
+TLS is not what authenticates this protocol: the pairing code runs SPAKE2 on
+the control stream, and a peer without it cannot produce valid confirmation
+tags regardless of its certificate. See `docs/SECURITY.md`.
+
+Because QUIC encrypts what it carries, the QUIC path also gives payload
+confidentiality that the TCP path does not.
+
+## 12. Conformance
 
 An implementation conforms to v1.0 if it passes:
 

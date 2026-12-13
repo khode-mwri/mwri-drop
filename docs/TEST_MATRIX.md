@@ -162,7 +162,7 @@ matrix that hides them is worse than no matrix.
 
 | Item | Status | Note |
 | --- | --- | --- |
-| QUIC transport (`--transport quic`) | **not implemented** | The flag parses and prints a notice; transfers use TCP. `quinn` is not wired in. Design note in `docs/DESIGN.md` §7. |
+| QUIC transport (`--transport quic`) | **pass (local)** | implemented over `quinn`; loopback tests transfer a multi-chunk tree byte-perfectly and reject a wrong code. Stays non-default: 88.6 MB/s vs 199.1 for TCP on loopback |
 | Zero-copy `TransmitFile` / `sendfile` | **not implemented** | Buffered reads everywhere. `docs/DESIGN.md` §1 explains why the naive version cannot coexist with per-chunk hashing, and the two-pass design that would. |
 | Android: Rust ABIs for arm64-v8a + x86_64 | **pass (CI)** | `cargo ndk` builds both in CI |
 | Android: Kotlin bindings generated from the core | **pass (local + CI)** | generated with `tools/gen_android_bindings.sh`, committed, and CI verifies they have not drifted |

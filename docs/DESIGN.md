@@ -120,16 +120,54 @@ handles and seek state.
 
 ---
 
-## 7. QUIC is behind a flag and is not implemented
+## 7. QUIC exists, and is not the default
 
-The specification is explicit: QUIC must not become the default unless real
-Wi-Fi benchmarks beat TCP, and those need hardware. Wiring `quinn` in without
-being able to measure it would produce a flag that sounds supported and is not.
+`--transport quic` now works: one bidirectional stream carries the control
+channel, N more carry disjoint chunk sets, and the frames are byte-identical to
+the TCP path because the handshake, manifest and verification code is shared
+rather than reimplemented.
 
-**Decision:** `--transport quic` parses, prints a clear notice, and falls back
-to TCP. [`TEST_MATRIX.md`](TEST_MATRIX.md) marks it **not implemented**, and
-the CHANGELOG says the same. When it lands it inherits the same framing codec
-and the same test matrix, because both transports carry identical frames.
+Measured on loopback (Windows 11, i5-11400H, 256 MiB, release build):
+
+| Transport | Streams | Throughput |
+| --- | ---: | ---: |
+| TCP | 4 | 199.1 MB/s |
+| QUIC | 4 | 88.6 MB/s |
+
+QUIC is **2.3× slower here**, so it stays behind the flag. That is the honest
+answer to "it does not become the default unless benchmarks on real Wi-Fi show
+it is better": on the only link that could be measured it is clearly worse.
+Loopback is unkind to QUIC because it pays for TLS record framing, packet
+numbering and per-packet crypto that a loopback link does not reward — real
+Wi-Fi with loss *might* close the gap, which is exactly what
+`bench/run_wifi.sh` is for. Until that measurement exists, TCP is the default.
+
+Two things QUIC does buy, and they are worth having behind a flag:
+
+- **Payload encryption for free.** QUIC's TLS layer encrypts everything it
+  carries, so unlike the TCP path a passive observer sees ciphertext rather
+  than file bytes. `docs/SECURITY.md` still recommends a container for
+  sensitive data, because that is true on the TCP default.
+- **No separate data port.** The streams live on the connection the handshake
+  already established, which is one fewer thing for a firewall or an AP to
+  interfere with.
+
+## 7a. Self-signed certificates, and why accepting them is not a hole
+
+QUIC wants a certificate. There is no PKI on a home LAN, so the receiver
+generates an ephemeral self-signed certificate per process — never written to
+disk, never reused — and the client accepts it without verification.
+
+That would be indefensible if TLS were the authentication. It is not: the
+pairing code runs SPAKE2 inside the control stream and exchanges confirmation
+tags there. A party without the code cannot complete the handshake no matter
+what certificate it presents, and one that intercepts the connection cannot
+produce valid confirmation tags either.
+
+What accepting any certificate *does* cost is protection against an active
+man-in-the-middle who could otherwise be detected by name mismatch — but such
+an attacker still cannot pass the PAKE, so the outcome is a failed transfer,
+not a compromised one. `docs/SECURITY.md` states this in the threat model.
 
 ---
 
