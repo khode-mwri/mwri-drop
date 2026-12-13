@@ -142,12 +142,21 @@ jobs:
             echo "No keystore secret: producing a debug-signed APK, and saying so"
             gradle --no-daemon assembleDebug
           fi
+      - name: Name the APK after the release
+        # Gradle's output is `app-debug.apk`, which says nothing about what it
+        # is to someone browsing a release page. Keep the `debug` marker: it is
+        # the honest signal that this build is not release-signed.
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find android/app/build/outputs -name '*.apk' -print -exec \
+            cp {} "dist/mwri-drop-${{ inputs.tag }}-debug.apk" \;
+          find dist -type f -print
+
       - uses: actions/upload-artifact@v4
         with:
           name: mwri-drop-android
-          path: |
-            android/app/build/outputs/**/*.apk
-            android/app/build/outputs/**/*.aab
+          path: dist/*.apk
 
   publish:
     name: publish release

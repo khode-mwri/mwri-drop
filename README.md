@@ -52,8 +52,23 @@ physical device — is recorded in [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
 
 ### Prebuilt binaries
 
-Release artifacts are produced only on request (`docs/RELEASE.md`). Grab the
-archive for your platform from the Releases page once one exists.
+**[Download the latest beta →](../../releases/latest)**
+
+| Your machine | File |
+| --- | --- |
+| Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.zip` |
+| Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.zip` |
+| macOS (Intel **or** Apple Silicon) | `mwri-drop-universal-apple-darwin.tar.gz` |
+| Linux x86_64 (any distro) | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` |
+| Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
+| Android 8.0+ | the `.apk` |
+
+Each archive holds a single `mwri-drop` binary. Linux builds are static musl,
+so they run on any distribution without matching a glibc version.
+
+**The beta is unsigned.** macOS Gatekeeper blocks the first launch: right-click
+→ *Open*, or `xattr -d com.apple.quarantine ./mwri-drop`. The Android APK is
+debug-signed. Neither is a bug; both are stated in the release notes.
 
 ### From source
 
