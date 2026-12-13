@@ -31,6 +31,9 @@ allow = [
     "Zlib",
     "MPL-2.0",
     "CC0-1.0",
+    # webpki-roots ships Mozilla's root certificate data under CDLA-Permissive-2.0,
+    # a permissive data licence. Pulled in by rustls for the QUIC transport.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

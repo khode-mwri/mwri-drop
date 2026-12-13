@@ -148,6 +148,21 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+/// The crypto backend for rustls.
+///
+/// Uses `ring` rather than `aws-lc-rs` on purpose. `aws-lc-rs` needs `cmake`
+/// and, for some targets, `nasm`, and it fails to link for
+/// `aarch64-unknown-linux-musl`, which is a target this project ships. `ring`
+/// cross-compiles everywhere we ship, and that matters more than a
+/// post-quantum key exchange we do not use.
+///
+/// The `ring` accessor is deprecated in favour of `aws-lc-rs`, so the
+/// attribute is scoped to this function with the reasoning attached, rather
+/// than suppressed project-wide.
+#[allow(deprecated)]
+fn rustls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 // ------------------------------------------------------------------ server
 
 /// A bound QUIC receiver, holding the endpoint and the ephemeral certificate.
@@ -172,7 +187,7 @@ impl QuicReceiver {
 
 /// Generate an ephemeral self-signed certificate and bind a QUIC endpoint.
 pub fn bind(addr: SocketAddr) -> Result<QuicReceiver> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = rustls_provider();
 
     // Ephemeral: generated per process, never written to disk, never reused.
     let certified = rcgen::generate_simple_self_signed(vec![CERT_NAME.to_string()])
@@ -287,7 +302,7 @@ pub async fn send_to(
     cfg: SendConfig,
     progress: Arc<Progress>,
 ) -> Result<SendReport> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = rustls_provider();
 
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_safe_default_protocol_versions()

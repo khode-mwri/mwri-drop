@@ -83,6 +83,10 @@ jobs:
       - name: Build aarch64 musl
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          # rustls's `ring` backend compiles a little C; the cross toolchain has
+          # to be named explicitly or the cc crate reaches for the host compiler.
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
         run: cargo build --release --target aarch64-unknown-linux-musl -p mwri_drop_cli
       - name: Verify static, runs in a minimal container
         run: |
