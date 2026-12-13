@@ -24,6 +24,11 @@ use tokio::net::TcpListener;
 #[derive(Parser, Debug)]
 #[command(
     name = "mwri-drop",
+    // Release assets carry the target triple in their filename so the download
+    // table is unambiguous, but help text should not inherit that: a user who
+    // kept the long name would see
+    // `Usage: mwri-drop-x86_64-pc-windows-msvc.exe <COMMAND>`.
+    bin_name = "mwri-drop",
     version,
     about = "Transfer very large files device-to-device over the local network",
     long_about = None,
