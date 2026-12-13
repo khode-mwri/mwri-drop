@@ -89,22 +89,38 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          mkdir -p dist
+          set -euo pipefail
+          mkdir -p dist build stage
           case "${{ matrix.target }}" in
             universal-apple-darwin) BIN=macos/mwri-drop ;;
             *) BIN=target/${{ matrix.target }}/release/mwri-drop ;;
           esac
+
+          # Flatten. `7z a archive.zip path/to/mwri-drop.exe` stores the whole
+          # directory path, so the archive unpacked to
+          # target/<triple>/release/mwri-drop.exe - a maze, not a download.
+          # Archiving from a staging directory puts the binary at the root.
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "dist/mwri-drop-${{ matrix.target }}.zip" "$BIN.exe" 2>/dev/null || \
-            7z a "dist/mwri-drop-${{ matrix.target }}.zip" "$BIN"
+            cp "${BIN}.exe" stage/mwri-drop.exe
+            ( cd stage && 7z a -mx=9 "../dist/mwri-drop-${{ matrix.target }}.zip" mwri-drop.exe > /dev/null )
+            # Also publish the bare executable: on Windows an unzip step is pure
+            # friction, and a name carrying the target triple leaves no doubt
+            # about which architecture it is.
+            cp "${BIN}.exe" "build/mwri-drop-${{ matrix.target }}.exe"
           else
-            tar -czf "dist/mwri-drop-${{ matrix.target }}.tar.gz" -C "$(dirname $BIN)" "$(basename $BIN)"
+            cp "$BIN" stage/mwri-drop
+            ( cd stage && tar -czf "../dist/mwri-drop-${{ matrix.target }}.tar.gz" mwri-drop )
           fi
+          rm -rf stage
+          ls -l dist build 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         with:
           name: mwri-drop-${{ matrix.target }}
-          path: dist/*
+          # `build/` holds the bare Windows executable, when there is one.
+          path: |
+            dist/*
+            build/*.exe
 
   build-android:
     name: build android APK/AAB
@@ -185,14 +201,16 @@ jobs:
 
             | Your machine | File |
             | --- | --- |
-            | Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.zip` |
-            | Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.zip` |
+            | Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.exe` (or the `.zip`) |
+            | Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.exe` (or the `.zip`) |
             | macOS (Intel **or** Apple Silicon) | `mwri-drop-universal-apple-darwin.tar.gz` |
             | Linux x86_64 (any distro) | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` |
             | Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
-            | Android 8.0+ | `app-debug.apk` |
+            | Android 8.0+ | `mwri-drop-<tag>-debug.apk` |
 
-            Each archive contains a single `mwri-drop` binary.
+            The Windows `.exe` files are also inside their `.zip`, for anyone whose
+            browser would rather not hand over an executable directly. Each
+            archive contains the binary at its root — no folders to dig through.
 
             ### Quick start
 
