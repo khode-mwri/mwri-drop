@@ -64,8 +64,11 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release -p mwri_drop_cli --target aarch64-apple-darwin
           cargo build --release -p mwri_drop_cli --target x86_64-apple-darwin
-          mkdir -p dist
-          lipo -create -output dist/mwri-drop \
+          # Deliberately NOT in dist/: anything left there is uploaded as a
+          # release asset, and a bare Mach-O binary called `mwri-drop` next to
+          # the archives is a trap for someone on Windows or Linux.
+          mkdir -p build macos
+          lipo -create -output macos/mwri-drop \
             target/aarch64-apple-darwin/release/mwri-drop \
             target/x86_64-apple-darwin/release/mwri-drop
         env:
@@ -88,7 +91,7 @@ jobs:
         run: |
           mkdir -p dist
           case "${{ matrix.target }}" in
-            universal-apple-darwin) BIN=dist/mwri-drop ;;
+            universal-apple-darwin) BIN=macos/mwri-drop ;;
             *) BIN=target/${{ matrix.target }}/release/mwri-drop ;;
           esac
           if [ "${{ matrix.archive }}" = "zip" ]; then
@@ -166,8 +169,59 @@ jobs:
           body: |
             ## mwri-drop ${{ inputs.tag }}
 
-            See `docs/TEST_MATRIX.md` in this commit for exactly which cells are
-            verified by automation and which still need a physical device.
+            Send very large files device-to-device over your own Wi-Fi. No cloud,
+            no account, no internet.
 
-            **Android note:** if no signing keystore was configured, the APK in
-            this release is **debug-signed** and is not suitable for distribution.
+            ### Download
+
+            | Your machine | File |
+            | --- | --- |
+            | Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.zip` |
+            | Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.zip` |
+            | macOS (Intel **or** Apple Silicon) | `mwri-drop-universal-apple-darwin.tar.gz` |
+            | Linux x86_64 (any distro) | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` |
+            | Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
+            | Android 8.0+ | `app-debug.apk` |
+
+            Each archive contains a single `mwri-drop` binary.
+
+            ### Quick start
+
+            ```bash
+            # on the receiver
+            mwri-drop receive --out ~/Downloads
+            # it prints an address, a 6-digit code and a QR code
+
+            # on the sender
+            mwri-drop send ./your-big-file --to 192.168.1.42:47820
+            ```
+
+            The sender asks for the code. Files are verified chunk by chunk with
+            BLAKE3 and the transfer only reports success once the whole-file hash
+            matches. Kill it and re-run it to resume.
+
+            ### This is a beta — read before testing
+
+            * **macOS binaries are unsigned.** Gatekeeper blocks the first launch.
+              Either right-click → Open, or run
+              `xattr -d com.apple.quarantine ./mwri-drop`, then
+              System Settings → Privacy & Security → *Open Anyway*.
+            * **Android is debug-signed.** Installable and testable, but not
+              distributable, and a later signed release cannot update over it
+              without an uninstall.
+            * **Nothing has been run on a physical device yet.** The six builds
+              here are automated and green, but the Wi-Fi throughput, permission
+              prompts, screen-off and AP-isolation cases in
+              `docs/MANUAL_TEST.md` still need real hardware.
+            * **QUIC is behind `--transport quic`** and is not the default:
+              88.6 MB/s against TCP's 199.1 on loopback.
+            * **No payload encryption on the default TCP path.** Integrity yes,
+              confidentiality no — see `docs/SECURITY.md`. Do not send anything
+              you would not put on a shared network.
+
+            `docs/TEST_MATRIX.md` in this commit records exactly which cells are
+            verified by automation and which are not.
+
+            **What to report:** anything in `docs/MANUAL_TEST.md` that fails, the
+            platform pair you tried and roughly what throughput you got. Real
+            Wi-Fi numbers are the thing this beta most needs.
