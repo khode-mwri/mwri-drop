@@ -25,24 +25,31 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             archive: zip
           - os: windows-latest
             target: aarch64-pc-windows-msvc
+            rust_targets: aarch64-pc-windows-msvc
             archive: zip
           - os: macos-latest
             target: universal-apple-darwin
+            # universal-apple-darwin is a lipo output, not a rustc target, so
+            # rustup rejects it. The two real targets are added in the build step.
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             archive: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            rust_targets: x86_64-unknown-linux-musl
             archive: tar.gz
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
+            rust_targets: aarch64-unknown-linux-musl
             archive: tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       # rustls's `ring` backend compiles C, so both musl targets need a real
       # cross C toolchain. Without this the aarch64 link fails exactly the way
