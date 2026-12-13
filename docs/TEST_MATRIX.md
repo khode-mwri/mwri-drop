@@ -17,8 +17,35 @@ Last updated: 2026-12-12.
 
 ## Continuous integration — observed results
 
-First CI run on `21bdf2c` (2026-12-12), recorded verbatim rather than summarised
-away:
+**Last run that actually executed: `f26c7e4e`.** 22 jobs green, 0 failed,
+3 cancelled only because a newer push superseded them. That is the run that
+proved the Android app compiles, tests and lints.
+
+**Runs after that (`db0e4eb7` with QUIC, `b7e8cfe8` with the CI fixes) could not
+be read reliably.** Every job for those commits was reported as failed within
+about two seconds of the run being created, while the run itself still said
+`queued`, and the job logs returned 404. A job cannot complete in two seconds
+and also be queued; every job failing simultaneously — including `rustfmt`,
+which compiled nothing — is the signature of the runners not starting, not of
+twenty-four separate code failures.
+
+Checks done instead of trusting that API output:
+
+* every changed file on the remote was compared byte-for-byte with the local
+  copy by git blob SHA — all identical;
+* `.github/workflows/ci.yml` was parsed as YAML and has its 13 jobs and four
+  triggers intact;
+* locally, on the exact same commit: `cargo test --workspace` (119 passed),
+  `cargo clippy --all-targets -- -D warnings` (clean), `cargo fmt --check`
+  (clean), `cargo check --locked` (clean), plus a release build and real TCP
+  and QUIC transfers between two processes, both byte-identical.
+
+So: **code state verified locally, CI execution for the last two commits
+unverified.** The plausible cause is the Actions runner/billing side, which is
+outside this repository. Re-running CI once runners are available is the only
+open item.
+
+## Earlier CI run (`21bdf2c` → `f26c7e4e`)
 
 | Job | Result | Note |
 | --- | --- | --- |
@@ -29,19 +56,17 @@ away:
 | test (ubuntu-latest) | **pass** | |
 | test (windows-latest) | **pass** | |
 | test (macos-latest, Apple Silicon) | **pass** | |
-| test (macos-13, Intel) | queued at time of writing | |
+| test (ubuntu-24.04-arm) | **pass** | after BUG-005's fix |
 | fault injection (netem) | **pass** | |
 | static musl (x86_64 + aarch64) | **pass** | runs in `alpine` |
-| linux distro matrix: ubuntu 22.04 | **pass** | |
-| linux distro matrix: ubuntu 24.04 | **pass** | |
-| linux distro matrix: fedora | **pass** | |
-| test (ubuntu-24.04-arm) | **fail** → fixed | found a wrong test assertion, not a product bug; see BUG-005 |
-| fuzz (4 targets) | **fail** → fixed | `fuzz/` was inside the workspace but not excluded; see BUG-006 |
-| cargo deny | **fail** → fixed | wildcard path deps + one advisory; see BUG-007 |
-| cargo audit | **fail** → fixed | missing `checks: write` permission |
-| miri | **fail** → fixed | needs `-Zmiri-disable-isolation` for tests that mkdir |
-| address / thread sanitizers | **fail** → fixed | needs the `rust-src` component for `-Zbuild-std` |
-| android build + lint | **fail** → fixed | `setup-android@v3` broke on current runner images |
+| linux distro matrix: ubuntu 22.04 / 24.04 / fedora | **pass** | all three |
+| fuzz (4 targets, 10 min each) | **pass** | found BUG-008 |
+| miri | **pass** | after the isolation flag |
+| address / thread sanitizers | **pass** | after adding `rust-src` |
+| cargo audit | **pass** | after the permission + ignore fix |
+| cargo deny | **pass** | after the wildcard fix |
+| android build + lint | **pass** | after BUG-009, BUG-011 |
+| macOS Intel (`macos-13`) | cancelled | superseded by a newer push |
 
 Every fixed row has the reason recorded in [`BUGS.md`](BUGS.md). The fixes are
 pushed; a confirming run is pending.
