@@ -15,52 +15,50 @@ Last updated: 2026-12-12.
 | **not implemented** | Feature absent; see [`BUGS.md`](BUGS.md) / known limitations |
 | **n/a** | Not applicable |
 
-## Continuous integration — observed results
+## Continuous integration — verified green on HEAD
 
-**Last run that actually executed: `f26c7e4e`.** 22 jobs green, 0 failed,
-3 cancelled because a newer push superseded them. That is the run that proved
-the Android app compiles, tests and lints.
+**Run 49147475587, commit `9c6feaf9`, manual dispatch.** This one genuinely
+executed: every job has a step list and real logs.
 
-**The three runs after it never started** (`e79995e3`, `db0e4eb7`, `b7e8cfe8`,
-`fb3ce138`). Each sat in the queue for 20–30 minutes without a runner picking it
-up, and was then cancelled by the concurrency group the moment the next commit
-arrived:
+| Job | Result |
+| --- | --- |
+| rustfmt (+ the workflow structure check) | **pass** |
+| clippy (ubuntu / macos / windows) | **pass** ×3 |
+| test (ubuntu-latest) | **pass** |
+| test (ubuntu-24.04-arm) | **pass** |
+| test (windows-latest) | **pass** |
+| test (macos-latest, Apple Silicon) | **pass** |
+| test (macos-13, Intel) | **queued** — Intel runner availability; 18+ min without being picked up |
+| static musl (x86_64 + aarch64) | **pass** |
+| android build + lint | **pass** |
+| cargo audit | **pass** |
+| cargo deny | **pass** |
+| fault injection (netem) | **pass** |
 
-| Run | created | cancelled | reason |
-| --- | --- | --- | --- |
-| `e79995e3` | 00:09 | 00:51 | superseded by `db0e4eb7` |
-| `db0e4eb7` | 00:51 | 01:12 | superseded by `b7e8cfe8` |
-| `b7e8cfe8` | 01:12 | 01:43 | superseded by `fb3ce138` |
-| `fb3ce138` | 01:43 | — | still queued |
+**13 of 14 green, 0 failed, 1 stuck in the Intel-macOS queue.**
 
-Two causes, both fixable:
+### Why CI had stopped executing at all
 
-1. **The workflow was too heavy to be picked up promptly.** Four fuzz targets at
-   ten minutes each, plus a 20 GiB soak, plus Miri and two sanitizer runs — the
-   run took longer to queue than to become obsolete.
-2. **`cancel-in-progress: true` did its job.** Every push killed the previous
-   verification, which is correct for pull requests and useless for a project
-   committed to a single branch at speed.
+Four consecutive runs before this one reported every job as failed within about
+two seconds, with **no steps** and job logs returning 404. That is not a test
+failure: the job never started.
 
-**Fixed by splitting the workflow** (BUG-012): `ci.yml` keeps the fast gate —
-rustfmt, clippy ×3, test ×5, static musl, Android, `cargo audit`, `cargo deny`,
-fault injection — and `nightly.yml` takes the expensive checks (fuzz ×4,
-sanitizers, Miri, the distro matrix, the soak). Nightly does **not** cancel in
-progress.
+The cause was account-level, not code-level. The account had five *Budgets and
+alerts* entries, all capped at `$0.00`, one of them named explicitly
+`khode-mwri · Actions` and marked **Usage blocked**. A private repository's
+Actions minutes are metered, so usage beyond the free allowance counts as
+spending — and a zero-dollar budget blocks all of it. Every job died before its
+first step.
 
-This was the same failure mode as BUG-009, one level up: a gate that appears to
-run and verifies nothing. It is recorded as a bug rather than as a config
-tweak, because "CI is green" is only meaningful if CI actually executed.
+**Fix:** the repository was made public, where Actions usage is free and
+unmetered, so the zero-dollar budget no longer applies. CI executed immediately
+afterwards. Recorded as BUG-012.
 
-Checks done for the un-run commits instead of trusting the queue:
+### What this means for the matrix below
 
-* every changed file on the remote was compared byte-for-byte with the local
-  copy by git blob SHA — all identical;
-* both workflow files parsed as YAML, with their jobs and triggers intact;
-* locally, on the same commit: `cargo test --workspace` (119 passed),
-  `cargo clippy --all-targets -- -D warnings` (clean), `cargo fmt --check`
-  (clean), `cargo check --locked` (clean), a release build, and real TCP and
-  QUIC transfers between two processes, both byte-identical.
+Everything marked **pass (CI)** now refers to a run that actually ran. The
+`macos-13` Intel cell is the one CI cell still unverified, for runner-supply
+reasons rather than code.
 
 ## Earlier CI run (`21bdf2c` → `f26c7e4e`)
 

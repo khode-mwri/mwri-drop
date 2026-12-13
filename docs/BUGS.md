@@ -426,43 +426,46 @@ in our code and the other was a false positive in third-party generated code.
 
 ---
 
-## BUG-012 — CI appeared to run and verified nothing
+## BUG-012 — CI reported failures without executing anything
 
-**Area:** CI configuration
+**Area:** CI / account configuration
 **Debug pass:** 7
-**Severity:** high for confidence — a green gate that never executed is worse
-than no gate at all
+**Severity:** high for confidence — a gate that never runs is worse than no gate
 
-**Symptom.** Four consecutive pushes produced runs that never started. Each sat
-queued for 20–30 minutes and was then cancelled by the concurrency group when
-the next commit arrived. The API reported the contradiction directly: a run
-whose status was `queued` while all of its jobs read `completed`.
+**Symptom.** Consecutive runs for `e79995e3`, `db0e4eb7`, `b7e8cfe8`,
+`fb3ce138`, `b1655c22` and `9c6feaf9` each reported **every job failed within
+about two seconds**, with an **empty step list** and job logs returning 404. The
+API simultaneously reported the run as `queued`, which cannot be true of a run
+whose jobs have finished.
 
-**Root cause, two parts.**
+**Root cause — account, not code.** The account carried five *Budgets and
+alerts* entries, all capped at `$0.00`, one of them named explicitly
+`khode-mwri · Actions` and marked **Usage blocked**. Actions minutes on a
+*private* repository are metered, so any usage beyond the free allowance counts
+as spending, and a zero-dollar budget blocks all of it. Every job therefore died
+before its first step — which is exactly what "failed with no steps" means.
 
-1. **The workflow was heavier than the queue could absorb.** Four fuzz targets
-   at ten minutes each, a 20 GiB soak, Miri, and two sanitizer runs — the job
-   would not be picked up before it was obsolete.
-2. **`cancel-in-progress: true`** then did exactly what it says, killing the
-   previous verification on every push. Correct for pull requests; actively
-   harmful for a single-branch project being committed to quickly.
+**My first diagnosis was wrong**, and it is recorded rather than tidied away: I
+concluded the workflow was too heavy to be picked up and that
+`cancel-in-progress` was killing runs before they started. Both observations
+were real — runs *were* cancelled by later pushes, and the workflow *was*
+heavy — but neither was the cause. The split into `ci.yml` and `nightly.yml`
+stays, because a fast gate plus a scheduled heavy pass is worth doing anyway;
+it just fixed nothing.
 
-Neither is a code bug, which is exactly why it went unnoticed for several
-rounds: every local check passed, and the remote signal was ambiguous.
+**Fix.** The repository was made public (with the owner's explicit approval),
+where Actions usage is free and unmetered, so the zero-dollar budget no longer
+applies. CI executed immediately: run `49147475587` on `9c6feaf9`, 13 of 14 jobs
+green, 0 failed, with the Intel macOS runner still queued for availability.
 
-**Fix.** Split into `ci.yml` (fast gate on every push: rustfmt, clippy ×3,
-test ×5, static musl, Android, audit, deny, fault injection) and `nightly.yml`
-(fuzz ×4, sanitizers, Miri, distro matrix, soak — scheduled and dispatchable,
-and it does **not** cancel in progress).
+**Detection added.** `tools/check_workflows.py` runs on every push and asserts
+both workflow files parse, contain the expected job names, keep the heavy jobs
+out of the fast gate, and never cancel a nightly run in progress.
 
-**Detection added.** Both workflow files are parsed as YAML and asserted to
-contain the expected job names, so a mangled split fails loudly instead of
-producing a run that looks fine.
-
-**Lesson.** This is BUG-009 one level up: the same failure mode — a step that
-reports success while doing nothing — and the same remedy, which is to assert
-on the output rather than on the exit code. A test suite you never ran and a
-workflow that never started look identical in a status badge.
+**Lesson.** "Failed with no steps" is a distinct state from "failed", and it
+means the job never started. Any CI health check must distinguish them, because
+a status badge renders both identically as red — and a red gate that never ran
+and a green gate that never ran are the same lie.
 
 ---
 
