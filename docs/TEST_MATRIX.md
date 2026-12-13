@@ -28,7 +28,7 @@ executed: every job has a step list and real logs.
 | test (ubuntu-24.04-arm) | **pass** |
 | test (windows-latest) | **pass** |
 | test (macos-latest, Apple Silicon) | **pass** |
-| test (macos-13, Intel) | **queued** — Intel runner availability; 18+ min without being picked up |
+| test (macos-13, Intel) | **moved to nightly** — the Intel runner sat queued 38 min without starting, parking the whole run at "in progress" |
 | static musl (x86_64 + aarch64) | **pass** |
 | android build + lint | **pass** |
 | cargo audit | **pass** |
@@ -56,9 +56,17 @@ afterwards. Recorded as BUG-012.
 
 ### What this means for the matrix below
 
-Everything marked **pass (CI)** now refers to a run that actually ran. The
-`macos-13` Intel cell is the one CI cell still unverified, for runner-supply
-reasons rather than code.
+Everything marked **pass (CI)** now refers to a run that actually ran.
+
+### Intel macOS is verified nightly, not on every push
+
+The `test (macos-13)` cell was moved out of the fast gate after one of these
+runs sat queued for **38 minutes** without the job ever starting. GitHub's Intel
+macOS runners are scarce, and a job waiting on one keeps the entire run at
+"in progress" — which means a green fast gate never reports as green. The
+coverage is not dropped: `nightly.yml` runs the same suite on `macos-13`, where
+a long queue costs nothing. On real hardware it is covered by
+`MANUAL_TEST.md`.
 
 ## Earlier CI run (`21bdf2c` → `f26c7e4e`)
 

@@ -62,7 +62,10 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - macos-13          # Intel
+          # macos-13 (Intel) lives in nightly.yml, not here. GitHub's Intel
+          # macOS runners are scarce enough that a job sat queued for 38
+          # minutes without starting, which parks the whole fast gate at
+          # "in progress" and makes CI useless as a signal.
           - macos-latest      # Apple Silicon
           - windows-latest
     steps:

@@ -46,6 +46,9 @@ EXPECTED = {
         "soak",
         "sanitizers",
         "miri",
+        # Intel macOS lives here because its runner is scarce; a 38-minute
+        # queue in the fast gate parks every push at "in progress".
+        "macos-intel",
     },
 }
 

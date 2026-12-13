@@ -146,3 +146,22 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         run: cargo +nightly miri test -p mwri_drop_core --lib
+
+  # Intel macOS, deliberately not in the fast gate.
+  #
+  # GitHub's macos-13 runners are scarce enough that one sat queued for 38
+  # minutes without starting, which parks every pushed CI run at "in progress"
+  # and turns the signal into noise. Here a long queue costs nothing, and the
+  # platform still gets its automated run.
+  macos-intel:
+    name: test (macos-13, Intel)
+    runs-on: macos-13
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit + property + loopback + fault injection
+        run: cargo test --workspace --all-targets
+      - name: Cross-process interop (two real CLI processes)
+        run: cargo test -p mwri_drop_cli --test cross_process -- --nocapture
