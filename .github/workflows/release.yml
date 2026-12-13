@@ -44,6 +44,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rustls's `ring` backend compiles C, so both musl targets need a real
+      # cross C toolchain. Without this the aarch64 link fails exactly the way
+      # the CI job did before the same fix was applied there.
+      - name: Install cross toolchains
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
       - name: Build (macOS universal)
         if: matrix.target == 'universal-apple-darwin'
         run: |
@@ -65,6 +72,9 @@ jobs:
         run: cargo build --release -p mwri_drop_cli --target ${{ matrix.target }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+          CC_x86_64_unknown_linux_musl: musl-gcc
 
       - name: Package
         shell: bash
@@ -141,6 +151,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
+          # A tag carrying a semver pre-release suffix publishes as a
+          # pre-release, so a beta never gets offered as "latest".
+          prerelease: ${{ contains(inputs.tag, '-') }}
           generate_release_notes: true
           files: artifacts/**/*
           body: |

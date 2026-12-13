@@ -4,6 +4,23 @@ All notable changes are recorded here. This project follows
 [Semantic Versioning](https://semver.org/); the wire protocol has its own major
 version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
+## [0.1.0-beta.1] — 2026-12-13
+
+First beta, published so the thing can actually be tried on real machines.
+Everything is listed under *Unreleased* below; the caveats specific to this
+build are:
+
+- **macOS binaries are unsigned** (no Developer ID), so Gatekeeper blocks them
+  on first launch. `README.md` has the two-step workaround.
+- **The Android APK is debug-signed**, because no keystore was supplied. It is
+  installable and testable, but not distributable, and a later release-signed
+  build cannot update it over the top without an uninstall.
+- **Nothing has been run on a physical device yet.** The four platform builds
+  are automated and green; the Wi-Fi, permission-prompt and screen-off cases
+  in `docs/MANUAL_TEST.md` still need hardware.
+- QUIC works and is benchmarked, but is not the default: 88.6 MB/s against
+  TCP's 199.1 on loopback.
+
 ## [Unreleased]
 
 ### Added

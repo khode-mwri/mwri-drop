@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-mwri_drop_core = { version = "0.1.0", path = "../crates/mwri_drop_core" }
+mwri_drop_core = { version = "0.1.0-beta.1", path = "../crates/mwri_drop_core" }
 arbitrary = { version = "1", features = ["derive"] }
 
 [[bin]]
