@@ -24,7 +24,9 @@ version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 - Resume proven by interrupting a transfer and asserting only missing chunks
   are re-sent.
 - UniFFI bindings and an Android app (Compose, `dataSync` foreground service,
-  Wi-Fi network binding, MediaStore publishing, share-intent intake).
+  Wi-Fi network binding, MediaStore publishing, share-intent intake). Builds,
+  runs its protocol conformance tests against the real Rust decoder, and
+  passes lint in CI. Not yet run on a physical device.
 - CI for Windows, macOS (Intel + Apple Silicon), Linux (Ubuntu, Fedora,
   x86_64 + aarch64, static musl), Android, plus fuzz, fault injection,
   sanitizers, Miri, `cargo audit` and `cargo deny`.

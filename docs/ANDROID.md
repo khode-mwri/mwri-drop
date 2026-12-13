@@ -75,6 +75,24 @@ a callback and rebinds if the network flaps.
 
 Not requested: `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`.
 
+## Lint
+
+`:app:lintDebug` runs with `abortOnError = true`, so lint failures break the
+build. One exception is scoped in `android/app/lint.xml` and only one:
+
+```xml
+<issue id="NewApi">
+    <ignore path="**/uniffi/**" />
+</issue>
+```
+
+The generated bindings reference `java.lang.ref.Cleaner` (API 33) but already
+guard it with `Class.forName` and fall back to a JNA cleaner, which lint cannot
+see through reflection. Disabling `NewApi` project-wide would also have hidden
+a real bug in our own code — `MediaStore.Downloads` is API 29+ and minSdk is
+26, and that one genuinely was unguarded until it was annotated. Scoping the
+exception keeps the check useful.
+
 ## Building
 
 ```bash

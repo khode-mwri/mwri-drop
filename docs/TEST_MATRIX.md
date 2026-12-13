@@ -165,9 +165,12 @@ matrix that hides them is worse than no matrix.
 | QUIC transport (`--transport quic`) | **not implemented** | The flag parses and prints a notice; transfers use TCP. `quinn` is not wired in. Design note in `docs/DESIGN.md` §7. |
 | Zero-copy `TransmitFile` / `sendfile` | **not implemented** | Buffered reads everywhere. `docs/DESIGN.md` §1 explains why the naive version cannot coexist with per-chunk hashing, and the two-pass design that would. |
 | Android: Rust ABIs for arm64-v8a + x86_64 | **pass (CI)** | `cargo ndk` builds both in CI |
-| Android: Kotlin bindings generated from the core | **pass (local)** | generated with `tools/gen_android_bindings.sh` and committed; see BUG-009 for the three silent failure modes |
-| Android: app compiles and lints | **configured** | bindings are now present, so this should compile; awaiting a CI run |
-| Android: installed and run on a device/emulator | **manual** | never run in this environment |
+| Android: Kotlin bindings generated from the core | **pass (local + CI)** | generated with `tools/gen_android_bindings.sh`, committed, and CI verifies they have not drifted |
+| Android: app compiles (`:app:assembleDebug`) | **pass (CI)** | |
+| Android: protocol conformance test vs the Rust decoder | **pass (CI)** | JVM tests drive the host cdylib built in the same job |
+| Android: `:app:lintDebug` | **pass (CI)** | one scoped exception, documented in `android/app/lint.xml` |
+| Android: signed release build | **configured** | needs keystore secrets; falls back to a debug-signed APK |
+| Android: installed and run on a device/emulator | **manual** | never run in this environment — see `MANUAL_TEST.md` |
 | `--transport quic` benchmarks | **n/a** | depends on QUIC landing first |
 
 ## How to reproduce the local numbers

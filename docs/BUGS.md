@@ -385,6 +385,47 @@ encode, one byte over `MAX_PAYLOAD` must not) plus the 10,000-file test itself.
 
 ---
 
+## BUG-011 — Lint blocked the Android build on correct generated code
+
+**Area:** Android / lint
+**Debug pass:** 6
+**Severity:** low in itself, but it blocked the whole Android job
+**Status:** resolved
+
+**Symptom.** `:app:lintDebug` failed with four `[NewApi]` errors, then three:
+
+```
+MediaStorePublisher.kt:53  Field requires API level 29 (current min is 26)
+uniffi/mwri_drop_ffi.kt:1475  Call requires API level 33: java.lang.ref.Cleaner#create
+```
+
+**Two different findings wearing the same badge.**
+
+*The first was real.* `MediaStore.Downloads` is API 29+ and minSdk is 26. The
+runtime guard existed in `publish()`, but the guard was in the **caller**, so
+the callee had to state the contract. `@RequiresApi(Build.VERSION_CODES.Q)`
+on `publishViaMediaStore` is both the fix and the documentation.
+
+*The second was lint being wrong.* The generated UniFFI bindings reference
+`java.lang.ref.Cleaner`, which only exists from API 33 — but the generated
+code already handles that: it probes with `Class.forName` and falls back to a
+JNA-based cleaner on older devices. Lint cannot see through reflection, so it
+reports the guarded call as unguarded.
+
+**Fix.** A scoped `lint.xml` ignores `NewApi` for `src/main/java/uniffi/**`
+only. Disabling `NewApi` project-wide was the tempting shortcut and would have
+hidden the MediaStore bug that the same check had just caught — which is the
+clearest possible argument for scoping it instead.
+
+The bindings are committed generated code, so hand-editing the generated file
+would have been reverted on the next regeneration.
+
+**Lesson.** When two identical-looking lint errors appear, check whether they
+have the same cause before fixing either. Here one was a genuine API-level bug
+in our code and the other was a false positive in third-party generated code.
+
+---
+
 ## Known limitations carried forward
 
 Not bugs, but things a reader should not have to discover by surprise:
