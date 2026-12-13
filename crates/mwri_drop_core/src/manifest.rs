@@ -179,9 +179,17 @@ impl Manifest {
 
     /// Write atomically: temp file + rename, so a crash mid-write cannot
     /// leave a half-parsed manifest behind.
+    ///
+    /// The temp name carries a random suffix. A fixed one meant two writers
+    /// aiming at the same manifest — a failed transfer's writer that had not
+    /// yet stopped, and the next attempt's — could interleave, and one could
+    /// rename the other's half-written file into place.
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
         let json = self.to_json()?;
-        let tmp = path.with_extension("json.tmp");
+        let mut suffix = std::ffi::OsString::from(".");
+        suffix.push(hex::encode(rand::random::<[u8; 6]>()));
+        suffix.push(".tmp");
+        let tmp = path.with_extension(suffix);
         std::fs::write(&tmp, json.as_bytes()).map_err(|e| Error::IoAt {
             path: tmp.clone(),
             source: e,

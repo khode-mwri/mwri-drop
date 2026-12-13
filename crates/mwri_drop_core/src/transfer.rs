@@ -1200,13 +1200,37 @@ pub async fn receive_on(
     }
     drop(write_tx);
 
+    // Drain every data task and the writer before returning, even on failure.
+    //
+    // Leaving the writer alive after a failed data task let a *finished*
+    // transfer keep mutating the destination: it went on writing chunks and
+    // rewriting the sidecar manifest while the next attempt was reading them.
+    // That produced a resume state which claimed chunks the file did not have,
+    // and the following verification failed with an empty error on the wire.
+    let mut first_err: Option<Error> = None;
     for t in data_tasks {
-        t.await
-            .map_err(|e| Error::Other(format!("data task panicked: {e}")))??;
+        match t.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(join) => {
+                if first_err.is_none() {
+                    first_err = Some(Error::Other(format!("data task panicked: {join}")));
+                }
+            }
+        }
     }
-    writer
-        .await
-        .map_err(|e| Error::Other(format!("writer panicked: {e}")))??;
+    if let Err(join) = writer.await {
+        if first_err.is_none() {
+            first_err = Some(Error::Other(format!("writer panicked: {join}")));
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
 
     // ---- whole-file verification ----
     let received = receiver_verify(&mut control, &state, &cfg).await?;

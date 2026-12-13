@@ -276,13 +276,32 @@ pub async fn receive_on(
     }
     drop(write_tx);
 
+    // Same rule as the TCP path: drain everything before returning, so a failed
+    // transfer cannot leave a writer mutating the destination behind it.
+    let mut first_err: Option<Error> = None;
     for t in tasks {
-        t.await
-            .map_err(|e| Error::Other(format!("data stream task panicked: {e}")))??;
+        match t.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(join) => {
+                if first_err.is_none() {
+                    first_err = Some(Error::Other(format!("data stream task panicked: {join}")));
+                }
+            }
+        }
     }
-    writer
-        .await
-        .map_err(|e| Error::Other(format!("writer panicked: {e}")))??;
+    if let Err(join) = writer.await {
+        if first_err.is_none() {
+            first_err = Some(Error::Other(format!("writer panicked: {join}")));
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
 
     let received = transfer::receiver_verify(&mut control, &state, &cfg).await?;
     let bytes_received = state.bytes_received();
