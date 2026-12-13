@@ -52,7 +52,10 @@ physical device — is recorded in [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
 
 ### Prebuilt binaries
 
-**[Download the latest beta →](../../releases/latest)**
+**[All releases →](../../releases)** · current: **v0.1.0-beta.1**
+
+> Links to `/releases`, not `/releases/latest`, on purpose: GitHub's "latest"
+> endpoint deliberately excludes pre-releases, so a beta linked that way 404s.
 
 | Your machine | File |
 | --- | --- |
