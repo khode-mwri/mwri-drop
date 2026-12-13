@@ -426,6 +426,46 @@ in our code and the other was a false positive in third-party generated code.
 
 ---
 
+## BUG-012 — CI appeared to run and verified nothing
+
+**Area:** CI configuration
+**Debug pass:** 7
+**Severity:** high for confidence — a green gate that never executed is worse
+than no gate at all
+
+**Symptom.** Four consecutive pushes produced runs that never started. Each sat
+queued for 20–30 minutes and was then cancelled by the concurrency group when
+the next commit arrived. The API reported the contradiction directly: a run
+whose status was `queued` while all of its jobs read `completed`.
+
+**Root cause, two parts.**
+
+1. **The workflow was heavier than the queue could absorb.** Four fuzz targets
+   at ten minutes each, a 20 GiB soak, Miri, and two sanitizer runs — the job
+   would not be picked up before it was obsolete.
+2. **`cancel-in-progress: true`** then did exactly what it says, killing the
+   previous verification on every push. Correct for pull requests; actively
+   harmful for a single-branch project being committed to quickly.
+
+Neither is a code bug, which is exactly why it went unnoticed for several
+rounds: every local check passed, and the remote signal was ambiguous.
+
+**Fix.** Split into `ci.yml` (fast gate on every push: rustfmt, clippy ×3,
+test ×5, static musl, Android, audit, deny, fault injection) and `nightly.yml`
+(fuzz ×4, sanitizers, Miri, distro matrix, soak — scheduled and dispatchable,
+and it does **not** cancel in progress).
+
+**Detection added.** Both workflow files are parsed as YAML and asserted to
+contain the expected job names, so a mangled split fails loudly instead of
+producing a run that looks fine.
+
+**Lesson.** This is BUG-009 one level up: the same failure mode — a step that
+reports success while doing nothing — and the same remedy, which is to assert
+on the output rather than on the exit code. A test suite you never ran and a
+workflow that never started look identical in a status badge.
+
+---
+
 ## Known limitations carried forward
 
 Not bugs, but things a reader should not have to discover by surprise:

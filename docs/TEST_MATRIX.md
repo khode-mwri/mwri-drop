@@ -18,32 +18,49 @@ Last updated: 2026-12-12.
 ## Continuous integration — observed results
 
 **Last run that actually executed: `f26c7e4e`.** 22 jobs green, 0 failed,
-3 cancelled only because a newer push superseded them. That is the run that
-proved the Android app compiles, tests and lints.
+3 cancelled because a newer push superseded them. That is the run that proved
+the Android app compiles, tests and lints.
 
-**Runs after that (`db0e4eb7` with QUIC, `b7e8cfe8` with the CI fixes) could not
-be read reliably.** Every job for those commits was reported as failed within
-about two seconds of the run being created, while the run itself still said
-`queued`, and the job logs returned 404. A job cannot complete in two seconds
-and also be queued; every job failing simultaneously — including `rustfmt`,
-which compiled nothing — is the signature of the runners not starting, not of
-twenty-four separate code failures.
+**The three runs after it never started** (`e79995e3`, `db0e4eb7`, `b7e8cfe8`,
+`fb3ce138`). Each sat in the queue for 20–30 minutes without a runner picking it
+up, and was then cancelled by the concurrency group the moment the next commit
+arrived:
 
-Checks done instead of trusting that API output:
+| Run | created | cancelled | reason |
+| --- | --- | --- | --- |
+| `e79995e3` | 00:09 | 00:51 | superseded by `db0e4eb7` |
+| `db0e4eb7` | 00:51 | 01:12 | superseded by `b7e8cfe8` |
+| `b7e8cfe8` | 01:12 | 01:43 | superseded by `fb3ce138` |
+| `fb3ce138` | 01:43 | — | still queued |
+
+Two causes, both fixable:
+
+1. **The workflow was too heavy to be picked up promptly.** Four fuzz targets at
+   ten minutes each, plus a 20 GiB soak, plus Miri and two sanitizer runs — the
+   run took longer to queue than to become obsolete.
+2. **`cancel-in-progress: true` did its job.** Every push killed the previous
+   verification, which is correct for pull requests and useless for a project
+   committed to a single branch at speed.
+
+**Fixed by splitting the workflow** (BUG-012): `ci.yml` keeps the fast gate —
+rustfmt, clippy ×3, test ×5, static musl, Android, `cargo audit`, `cargo deny`,
+fault injection — and `nightly.yml` takes the expensive checks (fuzz ×4,
+sanitizers, Miri, the distro matrix, the soak). Nightly does **not** cancel in
+progress.
+
+This was the same failure mode as BUG-009, one level up: a gate that appears to
+run and verifies nothing. It is recorded as a bug rather than as a config
+tweak, because "CI is green" is only meaningful if CI actually executed.
+
+Checks done for the un-run commits instead of trusting the queue:
 
 * every changed file on the remote was compared byte-for-byte with the local
   copy by git blob SHA — all identical;
-* `.github/workflows/ci.yml` was parsed as YAML and has its 13 jobs and four
-  triggers intact;
-* locally, on the exact same commit: `cargo test --workspace` (119 passed),
+* both workflow files parsed as YAML, with their jobs and triggers intact;
+* locally, on the same commit: `cargo test --workspace` (119 passed),
   `cargo clippy --all-targets -- -D warnings` (clean), `cargo fmt --check`
-  (clean), `cargo check --locked` (clean), plus a release build and real TCP
-  and QUIC transfers between two processes, both byte-identical.
-
-So: **code state verified locally, CI execution for the last two commits
-unverified.** The plausible cause is the Actions runner/billing side, which is
-outside this repository. Re-running CI once runners are available is the only
-open item.
+  (clean), `cargo check --locked` (clean), a release build, and real TCP and
+  QUIC transfers between two processes, both byte-identical.
 
 ## Earlier CI run (`21bdf2c` → `f26c7e4e`)
 

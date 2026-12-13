@@ -1,18 +1,18 @@
 name: CI
 
+# Fast gate: runs on every push. Everything slow or expensive lives in
+# nightly.yml, because forty minutes of fuzzing per push is what made this
+# workflow take longer to start than to finish.
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  schedule:
-    # Weekly soak run, Sunday 03:00 UTC.
-    - cron: '0 3 * * 0'
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Keep build times sane on shared runners.
   CARGO_INCREMENTAL: 0
 
 concurrency:
@@ -30,6 +30,12 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      # BUG-012: a workflow that never starts looks exactly like a workflow
+      # that passes. Assert the shape of these files on every push.
+      - name: Check the workflows themselves
+        run: |
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 tools/check_workflows.py
 
   clippy:
     name: clippy (${{ matrix.os }})
@@ -99,33 +105,6 @@ jobs:
           path: |
             target/x86_64-unknown-linux-musl/release/mwri-drop
             target/aarch64-unknown-linux-musl/release/mwri-drop
-
-  # Filesystem behaviour differs per distribution; test the ones we claim.
-  linux-distros:
-    name: linux distro matrix (${{ matrix.image }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        image:
-          - ubuntu:22.04
-          - ubuntu:24.04
-          - fedora:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build and test inside ${{ matrix.image }}
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} bash -c '
-            set -euo pipefail
-            if command -v apt-get >/dev/null; then
-              apt-get update -qq && apt-get install -y -qq curl build-essential pkg-config
-            else
-              dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config curl
-            fi
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            . "$HOME/.cargo/env"
-            cargo test -p mwri_drop_core
-          '
 
   # ---------------------------------------------------------------- android
   android:
@@ -240,28 +219,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
-  # ---------------------------------------------------------------- fuzz
-  fuzz:
-    name: fuzz (${{ matrix.target }}, 10m)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [frame_parser, handshake, manifest_parser, path_sanitizer]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
-      - name: Fuzz ${{ matrix.target }}
-        run: |
-          cd fuzz
-          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -timeout=25
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/
-
   # ------------------------------------------------------- fault injection
   fault-injection:
     name: fault injection (netem)
@@ -275,79 +232,3 @@ jobs:
         run: cargo test -p mwri_drop_core --test fault_injection -- --test-threads=1 --nocapture
         env:
           RUST_LOG: info
-
-  # ------------------------------------------------------- soak (long, manual)
-  # A 20 GiB loopback transfer, watching for memory growth, leaked handles and
-  # leftover temporary files. Too slow for every push, so it is scheduled and
-  # dispatchable only.
-  soak:
-    name: soak (20 GiB loopback)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p mwri_drop_cli
-      - name: Generate a biased-random 20 GiB file
-        run: |
-          # /dev/urandom for 20 GiB would dominate the runtime; a repeating
-          # 64 MiB random block is incompressible and still exercises the wire.
-          dd if=/dev/urandom of=/tmp/block bs=1M count=64 status=none
-          for i in $(seq 1 320); do cat /tmp/block; done > /tmp/soak.bin
-          ls -l /tmp/soak.bin
-      - name: Transfer it and watch resources
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/dst
-          ./target/release/mwri-drop receive --out /tmp/dst --yes --json --port 47840 > /tmp/recv.json &
-          RECV=$!
-          sleep 2
-          CODE=$(sed -n 's/.*code=\([0-9]\{6\}\).*/\1/p' /tmp/recv.json | head -1)
-          /usr/bin/time -v ./target/release/mwri-drop send /tmp/soak.bin \
-            --to 127.0.0.1:47840 --code "$CODE" --json 2> /tmp/time.log | tee /tmp/send.json
-          wait $RECV || true
-          echo "--- peak RSS ---"
-          grep -E "Maximum resident set size" /tmp/time.log
-          echo "--- leftovers (must be empty) ---"
-          find /tmp/dst -name '*.mwridrop-*' -print
-          echo "--- integrity ---"
-          sha256sum /tmp/soak.bin /tmp/dst/soak.bin
-
-  # ------------------------------------------------------- sanitizers/miri
-  sanitizers:
-    name: ${{ matrix.sanitizer }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        sanitizer: [address, thread]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          # -Zbuild-std needs the rust source, which is not installed by default.
-          components: rust-src
-      - name: Run under ${{ matrix.sanitizer }}
-        env:
-          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
-          RUSTDOCFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
-        run: |
-          cargo +nightly test -p mwri_drop_core --target x86_64-unknown-linux-gnu \
-            -Zbuild-std --lib
-
-  miri:
-    name: miri
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - name: Run miri on the pure-logic modules
-        # Isolation is disabled because several unit tests create temporary
-        # directories; the modules that matter here (framing, chunking,
-        # manifest, path safety) do real file I/O by design.
-        env:
-          MIRIFLAGS: -Zmiri-disable-isolation
-        run: cargo +nightly miri test -p mwri_drop_core --lib
