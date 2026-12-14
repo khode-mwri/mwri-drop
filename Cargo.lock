@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "mwri_drop_cli"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "clap",
  "hex",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "mwri_drop_core"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "blake3",
  "hex",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "mwri_drop_ffi"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "mwri_drop_core",
  "serde",

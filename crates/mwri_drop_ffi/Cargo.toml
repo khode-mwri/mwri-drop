@@ -15,7 +15,7 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
-mwri_drop_core = { version = "0.1.0-beta.2", path = "../mwri_drop_core" }
+mwri_drop_core = { version = "0.1.0-beta.3", path = "../mwri_drop_core" }
 # `tokio` is not optional: the exported `send`/`receive` are `async`, and UniFFI
 # must enter a Tokio runtime context before polling them. Without this feature
 # the first `tokio::spawn`/`TcpListener::bind` inside those bodies panics with
