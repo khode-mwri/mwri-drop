@@ -189,12 +189,27 @@ jobs:
         # guarantee a user can actually act on. Windows SmartScreen and macOS
         # Gatekeeper will both complain about the binaries; a published SHA-256
         # at least proves the file arrived intact.
+        #
+        # Paths are flattened to bare filenames. `download-artifact` recreates
+        # the artifact directory structure, so a naive `sha256sum` writes
+        # `mwri-drop-x86_64-pc-windows-msvc/build/mwri-drop-...exe` - and then
+        # `sha256sum -c` fails for every user, because no such path exists next
+        # to the file they downloaded. A checksum file that cannot be checked is
+        # worse than none.
         run: |
           set -euo pipefail
           cd artifacts
           find . -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.apk' \) \
-            -exec sha256sum {} + | sed 's#\./##' | sort -k2 > ../SHA256SUMS.txt
+            -print0 | xargs -0 sha256sum \
+            | sed -E 's#^([0-9a-f]{64})  .*/([^/]+)$#\1  \2#' \
+            | sort -k2 > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
+          # Fail loudly if a line still carries a directory, or is not a hash.
+          if grep -vqE '^[0-9a-f]{64}  [^/]+$' ../SHA256SUMS.txt; then
+            echo "::error::SHA256SUMS.txt has malformed lines"
+            grep -vE '^[0-9a-f]{64}  [^/]+$' ../SHA256SUMS.txt
+            exit 1
+          fi
 
       - uses: softprops/action-gh-release@v2
         with:
