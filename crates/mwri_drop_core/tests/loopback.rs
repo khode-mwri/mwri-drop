@@ -390,6 +390,68 @@ async fn resume_after_interruption_sends_only_missing_chunks() {
     );
 }
 
+/// A receiver that cannot write its destination must *say so* on the control
+/// channel.
+///
+/// It used to just drop the connection, so the sender reported
+/// `i/o error: early eof` — blaming the network for a destination problem on
+/// the other machine. The reason is the receiver's; only it knows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwritable_destination_reaches_the_sender_as_a_reason() {
+    let h = Harness::new();
+    h.write("a.bin", b"payload");
+
+    // A *directory* occupying the partial-file path makes the receiver fail
+    // with a real OS error after the manifest was read and accepted, which is
+    // exactly the case that used to end in a bare EOF.
+    std::fs::create_dir(h.dst.path().join("a.bin.mwridrop-partial")).unwrap();
+
+    let code = PairingCode::parse("918273").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files = h.sources(false);
+
+    let rcfg = ReceiveConfig {
+        code: code.clone(),
+        out_dir: h.dst.path().to_path_buf(),
+        streams: 2,
+        deadline: Duration::from_secs(10),
+        auto_accept: true,
+        device_name: "r".into(),
+        host_os: mwri_drop_core::pathsafe::HostOs::current(),
+    };
+    let recv = tokio::spawn(async move {
+        transfer::receive_on(listener, rcfg, Progress::new(1, 1), |_| true).await
+    });
+
+    let scfg = SendConfig {
+        code,
+        streams: 2,
+        deadline: Duration::from_secs(10),
+        device_name: "s".into(),
+        interrupt_after_bytes: None,
+        corrupt_chunk_once: None,
+    };
+    let err = transfer::send_to(addr, files, scfg, Progress::new(1, 1))
+        .await
+        .expect_err("an unwritable destination must fail the transfer");
+    let _ = recv.await;
+
+    let text = err.to_string();
+    assert!(
+        text.contains("receiver error"),
+        "the sender must surface the receiver's reason, got: {text}"
+    );
+    assert!(
+        text.contains("mwridrop-partial"),
+        "the reason must name what failed, got: {text}"
+    );
+    assert!(
+        !text.to_lowercase().contains("eof"),
+        "the sender is still reporting a bare EOF: {text}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn existing_file_is_not_overwritten() {
     let h = Harness::new();

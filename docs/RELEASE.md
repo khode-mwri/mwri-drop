@@ -30,12 +30,36 @@ without publishing unless `publish` is checked.
 
 | Target | Archive | Notes |
 | --- | --- | --- |
-| `x86_64-pc-windows-msvc` | `.zip` | |
-| `aarch64-pc-windows-msvc` | `.zip` | cross-built |
-| `universal-apple-darwin` | `.tar.gz` | `lipo` of arm64 + x86_64 |
-| `x86_64-unknown-linux-musl` | `.tar.gz` | static; runs on any distro |
-| `aarch64-unknown-linux-musl` | `.tar.gz` | static |
+| `x86_64-pc-windows-msvc` | `mwri-drop-windows-x64.zip`, `.exe` | x64 is what most PCs need |
+| `aarch64-pc-windows-msvc` | `mwri-drop-windows-arm64.zip`, `.exe` | cross-built |
+| `universal-apple-darwin` | `mwri-drop-universal-apple-darwin.tar.gz` | `lipo` of arm64 + x86_64 |
+| `x86_64-unknown-linux-musl` | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` | static; runs on any distro |
+| `aarch64-unknown-linux-musl` | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` | static |
 | Android | `.apk` / `.aab` | signed only if a keystore secret exists |
+
+The Windows assets are named after the architecture, not the Rust target
+triple: on a download page `windows-x64` is unambiguous and
+`x86_64-pc-windows-msvc` is not. The target triple stays in the artifact name
+and in the job name, where it is for us and not for the user.
+
+### Windows: the CRT is statically linked
+
+`.cargo/config.toml` sets `-C target-feature=+crt-static` for both
+`windows-msvc` targets, so the `.exe` does not import `VCRUNTIME140.dll` and
+runs on a machine with no Visual C++ 2015-2022 redistributable. Nothing has to
+be installed by the user.
+
+That flag cannot be exercised on a Linux or MinGW host, so it is verified
+**after** a release build, on the artifact itself:
+
+```bash
+# dumpbin (VS developer prompt) or llvm-objdump would do as well
+objdump -p mwri-drop-windows-x64.exe | grep -i -E 'vcruntime|msvcp'   # expect nothing
+```
+
+An import of `VCRUNTIME140.dll` here means the loader fails with `0xC0000135`
+on a clean machine — i.e. the program never starts — so treat a hit as a
+release blocker, not a warning.
 
 ## Signing
 
@@ -50,10 +74,18 @@ committed.
 | `MACOS_CERT_P12` | base64 of the Developer ID `.p12` |
 | `MACOS_SIGN_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
 
-Without these the binary is unsigned, and Gatekeeper will block it on first
-launch. That is expected, and the README tells users how to get past it
-(System Settings → Privacy & Security → *Open Anyway*, or
-`xattr -d com.apple.quarantine ./mwri-drop`).
+Without these the workflow still **ad-hoc signs** the `lipo` output
+(`codesign --force --sign - --timestamp=none`, then `codesign --verify`). A
+universal binary is signed as a whole, so both slices end up with a signature
+instead of one signed slice and one bare Mach-O. Ad-hoc is not trusted by
+Gatekeeper and there is no notarization ticket, so the first launch is still
+blocked: the release notes tell the user to clear the quarantine bit
+(`xattr -d com.apple.quarantine ./mwri-drop`) and then use System Settings →
+Privacy & Security → *Open Anyway*.
+
+With a real certificate the workflow should also submit the result to
+`notarytool` and staple the ticket; that half is not wired up, because it
+cannot be tested without the credentials.
 
 ### Android
 

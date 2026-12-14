@@ -25,9 +25,13 @@
          Files are read through the Storage Access Framework and written through
          MediaStore, neither of which needs legacy storage permissions. -->
 
+    <!-- Not required to install: some tablets and WSA images do not declare
+         Wi-Fi even though the app needs it to do anything useful. Refusing to
+         install reads as "the app will not open"; installing and saying "not
+         connected" is the honest version. The app itself never assumes Wi-Fi. -->
     <uses-feature
         android:name="android.hardware.wifi"
-        android:required="true" />
+        android:required="false" />
 
     <application
         android:name=".MwriDropApp"

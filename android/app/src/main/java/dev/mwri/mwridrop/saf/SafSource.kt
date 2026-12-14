@@ -49,6 +49,20 @@ class SafSource(
     // properties - matching it exactly is what lets the Kotlin build resolve.
     override fun relPath(): String = documentName
 
+    /**
+     * The size the core needs up front.
+     *
+     * This method is *not* fallible across the FFI boundary — the Rust trait
+     * declares `fn size(&self) -> u64`, no `Result` — so a throw here is turned
+     * into an unexpected callback error and the core panics; built with
+     * `panic = "abort"` that is a process kill, not something the UI can catch.
+     *
+     * Callers must therefore reject a document whose [resolvedSize] is negative
+     * *before* handing it to the core: `TransferEngine.send` does exactly that,
+     * and the `require` below only guards a caller that bypasses it. If it ever
+     * fires, the check above was skipped — the process is going down either way,
+     * but the message at least says why.
+     */
     override fun size(): ULong {
         require(resolvedSize >= 0) {
             "provider reports no size for $documentName; choose the file through the system picker instead"

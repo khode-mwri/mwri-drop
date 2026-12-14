@@ -94,6 +94,19 @@ pub enum Error {
     #[error("name collision could not be resolved for {0}")]
     CollisionUnresolvable(String),
 
+    /// The peer sent an `ERROR` frame instead of the frame we were waiting for.
+    ///
+    /// Carries the peer's own reason verbatim: the receiver knows *why* it
+    /// stopped (an unwritable destination, a full disk, a hash mismatch) and
+    /// the sender cannot work that out from a dropped connection. `resumable`
+    /// is the peer's answer to "can this be retried from verified chunks?".
+    #[error("receiver error ({code}): {message}")]
+    PeerError {
+        code: String,
+        message: String,
+        resumable: bool,
+    },
+
     #[error("transfer cancelled")]
     Cancelled,
 
@@ -105,17 +118,19 @@ impl Error {
     /// `true` when the caller can safely resume from the sidecar manifest
     /// instead of restarting from byte zero.
     pub fn is_resumable(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Error::Io(_)
-                | Error::IoAt { .. }
-                | Error::Timeout(_)
-                | Error::ConnectionClosed { .. }
-                | Error::ChunkMismatch { .. }
-                | Error::DestinationBusy { .. }
-                | Error::SourceChanged { .. }
-                | Error::DiskFull { .. }
-        )
+            | Error::IoAt { .. }
+            | Error::Timeout(_)
+            | Error::ConnectionClosed { .. }
+            | Error::ChunkMismatch { .. }
+            | Error::DestinationBusy { .. }
+            | Error::SourceChanged { .. }
+            | Error::DiskFull { .. } => true,
+            // The peer decided; do not second-guess it.
+            Error::PeerError { resumable, .. } => *resumable,
+            _ => false,
+        }
     }
 
     /// `true` when retrying the exact same operation may succeed

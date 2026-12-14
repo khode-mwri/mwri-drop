@@ -72,13 +72,32 @@ impl HostOs {
 /// One reason a name had to be changed, kept for the log entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenameReason {
-    IllegalChar { ch: char, replaced_with: char },
-    ReservedDeviceName { name: String },
+    IllegalChar {
+        ch: char,
+        replaced_with: char,
+    },
+    ReservedDeviceName {
+        name: String,
+    },
     TrailingDotOrSpace,
     Empty,
-    TooLong { from: usize, to: usize },
-    ControlChar { ch: char },
-    Collision { against: String },
+    TooLong {
+        from: usize,
+        to: usize,
+    },
+    ControlChar {
+        ch: char,
+    },
+    Collision {
+        against: String,
+    },
+    /// The projected *whole path* would have exceeded Windows' `MAX_PATH`, so a
+    /// directory component (or the file name) was shortened. Not the same
+    /// problem as `TooLong`, which is about one component of 255 bytes.
+    PathTooLong {
+        from: usize,
+        to: usize,
+    },
 }
 
 impl std::fmt::Display for RenameReason {
@@ -98,6 +117,11 @@ impl std::fmt::Display for RenameReason {
             RenameReason::TooLong { from, to } => write!(f, "name too long ({from} -> {to} bytes)"),
             RenameReason::ControlChar { ch } => write!(f, "control character {ch:?}"),
             RenameReason::Collision { against } => write!(f, "collides with {against:?}"),
+            RenameReason::PathTooLong { from, to } => write!(
+                f,
+                "path exceeds Windows MAX_PATH of {} (shortened {from} -> {to} bytes)",
+                WINDOWS_MAX_PATH
+            ),
         }
     }
 }
@@ -131,8 +155,27 @@ const REPLACEMENT: char = '_';
 /// Maximum single-component length on common filesystems (bytes).
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
-/// Windows `MAX_PATH` when long paths are not enabled.
+/// Windows `MAX_PATH`: the ceiling the Win32 path APIs enforce unless the
+/// machine has opted into long paths.
 pub const WINDOWS_MAX_PATH: usize = 260;
+
+/// Room kept for the longest sidecar written next to a receiving file
+/// (`.mwridrop-manifest.json`). The partial file and its manifest are created
+/// *before* the rename, so they — not the final name — are what a too-long path
+/// breaks first.
+pub const WINDOWS_SIDECAR_RESERVE: usize = 23;
+
+/// Longest final path we allow on Windows: `MAX_PATH` minus the terminating NUL
+/// and the sidecar reserve.
+pub const WINDOWS_MAX_FINAL_PATH: usize = WINDOWS_MAX_PATH - 1 - WINDOWS_SIDECAR_RESERVE;
+
+/// Room a file name always gets when a path has to be shortened. Small on
+/// purpose: the directory components carry the structure, the file name only
+/// has to stay recognisable.
+const WINDOWS_FILE_NAME_RESERVE: usize = 32;
+
+/// A shortened directory component is never cut below this many bytes.
+const MIN_SHORTENED_COMPONENT: usize = 8;
 
 fn is_windows_reserved(name: &str) -> Option<&'static str> {
     // Windows compares the *stem* (text before the first dot) and ignores
@@ -264,6 +307,133 @@ fn truncate_on_boundary(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+/// FNV-1a over the string's bytes.
+///
+/// Used only to keep shortened names distinct. It is deliberately not the
+/// protocol's BLAKE3: this is a naming detail, and a 32-bit value is plenty to
+/// tell two long directory names apart in one tree.
+fn short_hash(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Shorten one path component to at most `max_bytes`, keeping it *distinct*.
+///
+/// Plain truncation would merge two directories that share a 40-byte prefix
+/// (`.../holiday-photos-2019` and `.../holiday-photos-2020`), which silently
+/// puts files in the wrong folder. A six-hex-digit hash of the full name keeps
+/// them apart, and the `~` marks the name as generated rather than sent.
+pub fn shorten_component(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    // "~" + 6 hex digits.
+    const SUFFIX_LEN: usize = 7;
+    if max_bytes <= SUFFIX_LEN + 1 {
+        return truncate_on_boundary(name, max_bytes);
+    }
+
+    let suffix = format!("~{:06x}", short_hash(name) & 0x00ff_ffff);
+    let keep = max_bytes - SUFFIX_LEN;
+    let mut stem = truncate_on_boundary(name, keep);
+    if stem.is_empty() {
+        stem.push(REPLACEMENT);
+    }
+    // Trailing dots and spaces are silently dropped by Windows; never leave one.
+    while stem.ends_with([' ', '.']) {
+        stem.pop();
+    }
+    if stem.is_empty() {
+        stem.push(REPLACEMENT);
+    }
+    format!("{stem}{suffix}")
+}
+
+/// Length of the absolute path an output directory will really have.
+///
+/// `MAX_PATH` applies to the resolved path, so a relative `--out .` has to be
+/// measured from the current directory. Falls back to the given path when the
+/// current directory cannot be read.
+pub fn projected_path_len(dir: &Path) -> usize {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|c| c.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    abs.to_string_lossy().len()
+}
+
+/// How long each directory component may be so every path in a transfer stays
+/// inside [`WINDOWS_MAX_FINAL_PATH`].
+///
+/// Returns `usize::MAX` when nothing has to be shortened (always, off Windows).
+/// One cap is chosen for the whole transfer rather than a per-file allowance:
+/// two files in the same folder must stay in the same folder, so a component's
+/// shortened form can depend only on the component itself.
+pub fn windows_dir_component_cap(paths: &[&str], dir_len: usize) -> Result<usize> {
+    let limit = WINDOWS_MAX_FINAL_PATH;
+    // Everything is measured below `<dir>\`.
+    let fixed = dir_len + 1 + 1 + WINDOWS_FILE_NAME_RESERVE;
+
+    // Sanitizing is idempotent, so the lengths here are the real ones; the
+    // paths are built again file by file when the plan is assembled.
+    let mut dirs: Vec<Vec<String>> = Vec::with_capacity(paths.len());
+    for rel in paths {
+        let Ok(comps) = validate_relative(rel) else {
+            // An unusable path is refused later, with a better error than this
+            // helper could give.
+            continue;
+        };
+        let n = comps.len();
+        dirs.push(
+            comps[..n.saturating_sub(1)]
+                .iter()
+                .map(|c| sanitize_component(c, HostOs::Windows).result)
+                .collect(),
+        );
+    }
+
+    // Every single file has to fit; the budget is per path, not shared.
+    let fits = |cap: usize| dirs.iter().all(|d| fixed + dir_len_of(d, cap) <= limit);
+
+    if fits(MAX_COMPONENT_BYTES) {
+        return Ok(usize::MAX);
+    }
+    if !fits(MIN_SHORTENED_COMPONENT) {
+        return Err(Error::UnsafePath(format!(
+            "destination path is too deep for Windows: {} bytes of output directory plus \
+             {} levels of subdirectories leave no room for a {WINDOWS_MAX_PATH}-byte path; \
+             choose a shorter destination",
+            dir_len,
+            dirs.iter().map(Vec::len).max().unwrap_or(0),
+        )));
+    }
+
+    // Monotone in `cap`, so binary-search the largest cap that still fits:
+    // shorten as little as possible.
+    let (mut lo, mut hi) = (MIN_SHORTENED_COMPONENT, MAX_COMPONENT_BYTES);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(lo)
+}
+
+/// Bytes taken by a component chain, one separator each, capped per component.
+fn dir_len_of(dirs: &[String], cap: usize) -> usize {
+    dirs.iter().map(|d| d.len().min(cap) + 1).sum()
 }
 
 /// The key used to decide whether two names collide.
@@ -424,7 +594,34 @@ impl NameAllocator {
     /// Allocate a free name for `desired`, appending ` (n)` before the
     /// extension when needed. Always returns a name, never overwrites.
     pub fn allocate(&mut self, desired: &str) -> (String, Vec<RenameReason>) {
+        self.allocate_within(desired, usize::MAX)
+    }
+
+    /// As [`NameAllocator::allocate`], but every candidate — including the
+    /// collision counters — is kept within `max_bytes`.
+    ///
+    /// Used on Windows, where the room left for a name depends on how deep the
+    /// destination path already is.
+    pub fn allocate_within(
+        &mut self,
+        desired: &str,
+        max_bytes: usize,
+    ) -> (String, Vec<RenameReason>) {
         let mut reasons = Vec::new();
+
+        // Truncate first: a free name and every collision candidate below must
+        // obey the same budget, or "shortened" and "shortened (1)" differ in
+        // whether they fit at all.
+        let trimmed = if desired.len() > max_bytes {
+            let from = desired.len();
+            let t = truncate_preserving_extension(desired, max_bytes);
+            reasons.push(RenameReason::TooLong { from, to: t.len() });
+            Some(t)
+        } else {
+            None
+        };
+        let desired = trimmed.as_deref().unwrap_or(desired);
+
         let key = collision_key(desired, self.os);
 
         if let std::collections::hash_map::Entry::Vacant(e) = self.used.entry(key.clone()) {
@@ -434,10 +631,19 @@ impl NameAllocator {
 
         let (stem, ext) = split_extension(desired);
         for n in 1..=usize::MAX {
-            let candidate = if ext.is_empty() {
-                format!("{stem} ({n})")
+            let counter = format!(" ({n})");
+            // Keep `stem (n) ext` inside the budget: shorten the stem, never the
+            // counter (two files must not collapse to one name) or the extension.
+            let allowed = max_bytes.saturating_sub(counter.len() + ext.len());
+            let stem = if stem.len() > allowed {
+                truncate_on_boundary(stem, allowed.max(1))
             } else {
-                format!("{stem} ({n}){ext}")
+                stem.to_string()
+            };
+            let candidate = if ext.is_empty() {
+                format!("{stem}{counter}")
+            } else {
+                format!("{stem}{counter}{ext}")
             };
             let ckey = collision_key(&candidate, self.os);
             if !self.used.contains_key(&ckey) {
@@ -739,5 +945,92 @@ mod tests {
             Path::new("/out/a/b.txt")
         );
         assert!(safe_join(root, &["..".into()]).is_err());
+    }
+
+    #[test]
+    fn shortened_components_stay_distinct_and_bounded() {
+        let a = "holiday-photos-2019-in-iceland-with-the-family";
+        let b = "holiday-photos-2019-in-iceland-with-the-children";
+        let sa = shorten_component(a, 24);
+        let sb = shorten_component(b, 24);
+        assert!(sa.len() <= 24, "{sa}");
+        assert!(sb.len() <= 24, "{sb}");
+        // The whole point of the hash suffix: two long names must not collapse
+        // into one directory, which would drop files in the wrong folder.
+        assert_ne!(sa, sb, "shortening merged two distinct directory names");
+        assert!(
+            sa.starts_with("holiday"),
+            "the readable prefix survives: {sa}"
+        );
+        // A name that already fits is returned untouched.
+        assert_eq!(shorten_component("photos", 24), "photos");
+    }
+
+    #[test]
+    fn windows_dir_cap_fits_every_path_under_max_path() {
+        let deep = format!(
+            "{}/{}/{}/payload.bin",
+            "a".repeat(80),
+            "b".repeat(80),
+            "c".repeat(80)
+        );
+        let cap = windows_dir_component_cap(&[deep.as_str()], 40).unwrap();
+        assert!(cap < 80, "cap {cap} did not shorten anything");
+        // Output directory, three components with separators, the separator
+        // before the name and a usable name must all fit.
+        assert!(
+            40 + 3 * (cap + 1) + 1 + 12 <= WINDOWS_MAX_FINAL_PATH,
+            "cap {cap} still overflows MAX_PATH"
+        );
+    }
+
+    #[test]
+    fn windows_dir_cap_is_unbounded_when_short_paths_fit() {
+        assert_eq!(
+            windows_dir_component_cap(&["a/b/c.txt"], 20).unwrap(),
+            usize::MAX,
+            "short paths must not be renamed at all"
+        );
+        // The budget is per path: many files at mixed depths must not be added
+        // up until the tree looks too deep. (Found by the loopback suite: a
+        // real transfer of 30 files at four depths failed here.)
+        assert_eq!(
+            windows_dir_component_cap(
+                &[
+                    "a.txt",
+                    "nested/a/b/c/deep.bin",
+                    "many/small-00.txt",
+                    "many2/x/y.bin"
+                ],
+                90
+            )
+            .unwrap(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn windows_dir_cap_refuses_an_impossible_depth() {
+        // 250 bytes of output directory leaves nothing for a file name.
+        let err = windows_dir_component_cap(&["a/b/c.txt"], 250).unwrap_err();
+        assert!(err.to_string().contains("too deep for Windows"), "{err}");
+    }
+
+    #[test]
+    fn allocate_within_keeps_the_budget_and_the_counter() {
+        let long = format!("{}.txt", "x".repeat(40));
+        let mut a = NameAllocator::new(HostOs::Windows);
+
+        let (first, reasons) = a.allocate_within(&long, 20);
+        assert!(first.len() <= 20, "{first}");
+        assert!(first.ends_with(".txt"), "extension survives: {first}");
+        assert!(reasons
+            .iter()
+            .any(|r| matches!(r, RenameReason::TooLong { .. })));
+
+        let (second, _) = a.allocate_within(&long, 20);
+        assert!(second.len() <= 20, "{second}");
+        assert!(second.contains(" (1)"), "counter survives: {second}");
+        assert_ne!(first, second, "two files must never share a name");
     }
 }

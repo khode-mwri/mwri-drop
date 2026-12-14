@@ -239,6 +239,45 @@ pub async fn receive_on(
         .map_err(|_| Error::Timeout(cfg.deadline))?
         .map_err(|e| Error::Protocol(format!("QUIC handshake failed: {e}")))?;
 
+    receive_conn(&conn, &cfg, progress, &confirm).await
+}
+
+/// Serve QUIC transfer after transfer until the process is interrupted.
+///
+/// Same contract as [`transfer::receive_loop`], which `--transport tcp` uses.
+pub async fn receive_loop(
+    receiver: QuicReceiver,
+    cfg: ReceiveConfig,
+    confirm: impl Fn(&transfer::ManifestMsg) -> bool + Send + Sync,
+    mut on_result: impl FnMut(Result<ReceiveReport>),
+) -> Result<()> {
+    loop {
+        // No deadline on an idle endpoint: a receiver that has been waiting
+        // since lunch must not be declared timed out.
+        let Some(incoming) = receiver.endpoint.accept().await else {
+            return Err(Error::ConnectionClosed {
+                stage: "quic accept",
+            });
+        };
+        let result = match tokio::time::timeout(cfg.deadline, incoming).await {
+            Ok(Ok(conn)) => {
+                let progress = Progress::new(0, 0);
+                receive_conn(&conn, &cfg, progress, &confirm).await
+            }
+            Ok(Err(e)) => Err(Error::Protocol(format!("QUIC handshake failed: {e}"))),
+            Err(_) => Err(Error::Timeout(cfg.deadline)),
+        };
+        on_result(result);
+    }
+}
+
+/// One transfer on a QUIC connection that is already established.
+async fn receive_conn(
+    conn: &quinn::Connection,
+    cfg: &ReceiveConfig,
+    progress: Arc<Progress>,
+    confirm: &(impl Fn(&transfer::ManifestMsg) -> bool + Send + Sync),
+) -> Result<ReceiveReport> {
     // The sender opens the control stream first; that ordering is part of the
     // transport contract, not of the wire format.
     let (send, recv) = tokio::time::timeout(cfg.deadline, conn.accept_bi())
@@ -249,7 +288,16 @@ pub async fn receive_on(
 
     // No data port: QUIC streams live on this connection, so the sender is told
     // `data_port = 0` and ignores it.
-    let session = transfer::receiver_negotiate(&mut control, &cfg, &confirm, 0).await?;
+    let session = match transfer::receiver_negotiate(&mut control, cfg, confirm, 0).await {
+        Ok(s) => s,
+        Err(e) => {
+            // Negotiation already wrote the reason (an unwritable destination,
+            // a refused manifest) - but a QUIC send stream that is dropped
+            // instead of finished resets and discards it.
+            finish_control_notice(&mut control, conn).await;
+            return Err(e);
+        }
+    };
     let transfer::ReceiverSession { plan, token } = session;
 
     // ---- data phase ----
@@ -300,16 +348,39 @@ pub async fn receive_on(
         }
     }
     if let Some(e) = first_err {
+        // Same rule as the TCP path: a data-phase failure after the manifest
+        // was acknowledged is announced, not just signalled by hanging up.
+        transfer::send_error_notice(&mut control, &e).await;
+        finish_control_notice(&mut control, conn).await;
         return Err(e);
     }
 
-    let received = transfer::receiver_verify(&mut control, &state, &cfg).await?;
+    let received = match transfer::receiver_verify(&mut control, &state, cfg).await {
+        Ok(r) => r,
+        Err(e) => {
+            transfer::send_error_notice(&mut control, &e).await;
+            finish_control_notice(&mut control, conn).await;
+            return Err(e);
+        }
+    };
     let bytes_received = state.bytes_received();
 
     Ok(ReceiveReport {
         files: received,
         bytes_received,
     })
+}
+
+/// Make sure a notice written just before shutdown actually reaches the peer.
+///
+/// Dropping a `quinn::SendStream` resets it, which discards whatever the
+/// connection had buffered but not sent — so an `ERROR` frame written on the
+/// way out would be replaced by "connection lost" at the sender. `finish` marks
+/// the stream complete, and the short wait gives the driver time to put the
+/// bytes on the wire.
+async fn finish_control_notice(control: &mut BiStream, conn: &quinn::Connection) {
+    control.send.finish().ok();
+    let _ = tokio::time::timeout(transfer::ERROR_NOTICE_DEADLINE, conn.closed()).await;
 }
 
 // ------------------------------------------------------------------ client

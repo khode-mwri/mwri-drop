@@ -35,9 +35,21 @@ sidecar resume manifest need a real filesystem. On completion each file is
 inserted into `MediaStore.Downloads` under `Download/mwri-drop` with
 `IS_PENDING=1`, copied, then made visible.
 
+The sender's relative path is preserved. `DISPLAY_NAME` must be a bare file
+name — MediaProvider rejects a name containing `/` — so a received
+`tree/a.txt` becomes display name `a.txt` in
+`RELATIVE_PATH = Download/mwri-drop/tree`.
+
 Consequence to be aware of: peak disk use is roughly 2x the file size for the
 duration of one file. Streaming straight into MediaStore is the natural v2
 improvement.
+
+The staging copy is deleted only when **every** received file published
+successfully. If one insert is refused, the staging directory is kept and the
+transfer is reported as failed, naming the files that did not make it into
+Downloads — the alternative would be deleting the only copy of the bytes. The
+kept directory is cleared at the start of the next transfer, so it is a
+last-resort recovery window, not a permanent store.
 
 Android 8 and 9 have no `MediaStore.Downloads` collection, and the legacy
 route needs `WRITE_EXTERNAL_STORAGE`, which this app deliberately does not
@@ -48,11 +60,37 @@ and the UI says so.
 
 `TransferService` is declared `foregroundServiceType="dataSync"` and calls
 `startForeground` immediately, so a 10 GB transfer survives the screen turning
-off. It holds a `WIFI_MODE_FULL_HIGH_PERF` WifiLock and a multicast lock for
-the duration, released in a `finally` — success, failure and cancellation all
-release it.
+off.
 
-The activity can be recreated freely: the transfer lives in the service.
+A `dataSync` foreground service keeps the *process* alive but does not keep the
+CPU awake, so a **partial wake lock** (`PowerManager.PARTIAL_WAKE_LOCK`, tag
+`mwri-drop:transfer`) is held for the duration of the transfer. It is taken
+with a bounded timeout of **2 hours** rather than a bare `acquire()`, so a
+wedged transfer cannot hold the CPU awake indefinitely; after that the system
+drops it and the transfer stalls instead of flattening the battery.
+
+What is held, and until when:
+
+| Held thing | Acquired | Released |
+| --- | --- | --- |
+| partial wake lock | when a transfer starts | `finally` of the transfer job, or `onDestroy` |
+| `WIFI_MODE_FULL_HIGH_PERF` WifiLock | same | same |
+| multicast lock (mDNS replies) | same | same |
+| `bindProcessToNetwork(wifi)` | same | same |
+
+Success, failure and cancellation all take the same `finally` path, so nothing
+can be left behind, and `onDestroy` releases everything again defensively.
+
+The activity can be recreated freely: the transfer lives in the service. The
+service broadcasts its state transitions (`running`, `done`, `failed`,
+`cancelled`) as a package-scoped broadcast that the activity receives with
+`RECEIVER_NOT_EXPORTED`, which is what lets the buttons come back instead of
+staying disabled for the life of the activity.
+
+A failed transfer posts a separate, dismissible notification. That is not
+decoration: stopping the foreground state removes the progress notification, so
+without a second notification on its own id the user would never learn why
+anything failed.
 
 ## Mobile data on
 
@@ -71,9 +109,22 @@ a callback and rebinds if the network flaps.
 | `CHANGE_WIFI_MULTICAST_STATE` | receive mDNS replies |
 | `POST_NOTIFICATIONS` | progress notification (Android 13+) |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC` | keep the transfer alive |
-| `WAKE_LOCK` | held by the foreground service |
+| `WAKE_LOCK` | partial wake lock for the duration of a transfer, bounded to 2 hours |
 
 Not requested: `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`.
+
+`android.hardware.wifi` is declared `required="false"`: refusing to install on a
+device that does not advertise Wi-Fi (some tablets, Windows Subsystem for
+Android) reads as "the app will not open", while installing and showing "not
+connected to Wi-Fi" is the honest failure mode.
+
+## Supported ABIs
+
+Only 64-bit devices are supported: `arm64-v8a` and `x86_64`. The Rust core is
+not built for `armeabi-v7a`/`x86`, so installing on a 32-bit-only device fails
+with `INSTALL_FAILED_NO_MATCHING_ABIS`. That failure is expected, not a
+packaging bug — adding 32-bit ABIs without building the core for them would only
+turn it into a crash on first FFI call.
 
 ## Lint
 
@@ -110,6 +161,23 @@ cd android && ./gradlew :app:assembleDebug
 
 CI runs steps 1 and 3 on every push and re-runs step 2 into a temporary
 directory to diff against the committed copy, so the two cannot drift.
+
+### Two build settings the FFI cannot do without
+
+`DropClient::send` and `::receive` are `async`, and their bodies call Tokio
+(`tokio::spawn`, `tokio::time::sleep`, `TcpListener::bind`). UniFFI has to enter
+a runtime context before polling such a future, so both of these are load
+requirements, not preferences:
+
+* `crates/mwri_drop_ffi/Cargo.toml` enables uniffi's `tokio` feature, and the
+  export attribute says which runtime to use:
+  `#[uniffi::export(async_runtime = "tokio")]`. Without them the first Tokio
+  call panics with "there is no reactor running".
+* the workspace release profile must stay `panic = "unwind"`. UniFFI wraps
+  every exported call in `catch_unwind`, which is how a Rust panic becomes a
+  `FfiException` in Kotlin. With `panic = "abort"` the panic is a `SIGABRT`
+  that kills the app process, so `TransferService`'s `catch` never runs and the
+  user sees the app disappear instead of an error message.
 
 ### Why the bindings are committed
 

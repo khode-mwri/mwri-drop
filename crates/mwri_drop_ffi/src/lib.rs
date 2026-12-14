@@ -125,7 +125,12 @@ impl ListenerProgress {
 #[derive(uniffi::Object)]
 pub struct DropClient;
 
-#[uniffi::export]
+// `send` and `receive` are `async` and drive a Tokio reactor directly
+// (`tokio::spawn`, `tokio::time::sleep`, `TcpListener::bind`). UniFFI only
+// enters a runtime context for the future when it is told which one to use;
+// without this argument the future is polled with no reactor installed and the
+// first Tokio call panics, which on Android is a process-wide SIGABRT.
+#[uniffi::export(async_runtime = "tokio")]
 impl DropClient {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {

@@ -27,24 +27,32 @@ jobs:
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
             archive: zip
+            # Release-asset stem. Deliberately not the target triple: someone
+            # choosing a download should not have to know what
+            # `x86_64-pc-windows-msvc` means to avoid picking the ARM build.
+            asset: windows-x64
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             rust_targets: aarch64-pc-windows-msvc
             archive: zip
+            asset: windows-arm64
           - os: macos-latest
             target: universal-apple-darwin
             # universal-apple-darwin is a lipo output, not a rustc target, so
             # rustup rejects it. The two real targets are added in the build step.
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             archive: tar.gz
+            asset: universal-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             rust_targets: x86_64-unknown-linux-musl
             archive: tar.gz
+            asset: x86_64-unknown-linux-musl
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             rust_targets: aarch64-unknown-linux-musl
             archive: tar.gz
+            asset: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,6 +79,14 @@ jobs:
           lipo -create -output macos/mwri-drop \
             target/aarch64-apple-darwin/release/mwri-drop \
             target/x86_64-apple-darwin/release/mwri-drop
+          # lipo produces an unsigned binary, and a universal binary is signed
+          # as a whole: whichever slice carries no signature makes Gatekeeper
+          # refuse the download. Ad-hoc signing all slices is the best that can
+          # be done without a Developer ID certificate, and it at least makes
+          # the binary internally consistent (the quarantine bit still has to be
+          # cleared by the user - see the release notes).
+          codesign --force --sign - --timestamp=none macos/mwri-drop
+          codesign --verify --verbose=2 macos/mwri-drop
         env:
           # Signing and notarization happen only when credentials are supplied;
           # the repository must never contain them.
@@ -102,14 +118,14 @@ jobs:
           # Archiving from a staging directory puts the binary at the root.
           if [ "${{ matrix.archive }}" = "zip" ]; then
             cp "${BIN}.exe" stage/mwri-drop.exe
-            ( cd stage && 7z a -mx=9 "../dist/mwri-drop-${{ matrix.target }}.zip" mwri-drop.exe > /dev/null )
+            ( cd stage && 7z a -mx=9 "../dist/mwri-drop-${{ matrix.asset }}.zip" mwri-drop.exe > /dev/null )
             # Also publish the bare executable: on Windows an unzip step is pure
-            # friction, and a name carrying the target triple leaves no doubt
-            # about which architecture it is.
-            cp "${BIN}.exe" "build/mwri-drop-${{ matrix.target }}.exe"
+            # friction, and `windows-x64` leaves no doubt about which
+            # architecture it is.
+            cp "${BIN}.exe" "build/mwri-drop-${{ matrix.asset }}.exe"
           else
             cp "$BIN" stage/mwri-drop
-            ( cd stage && tar -czf "../dist/mwri-drop-${{ matrix.target }}.tar.gz" mwri-drop )
+            ( cd stage && tar -czf "../dist/mwri-drop-${{ matrix.asset }}.tar.gz" mwri-drop )
           fi
           rm -rf stage
           ls -l dist build 2>/dev/null || true
@@ -192,7 +208,7 @@ jobs:
         #
         # Paths are flattened to bare filenames. `download-artifact` recreates
         # the artifact directory structure, so a naive `sha256sum` writes
-        # `mwri-drop-x86_64-pc-windows-msvc/build/mwri-drop-...exe` - and then
+        # `mwri-drop-windows-x64/build/mwri-drop-...exe` - and then
         # `sha256sum -c` fails for every user, because no such path exists next
         # to the file they downloaded. A checksum file that cannot be checked is
         # worse than none.
@@ -234,12 +250,16 @@ jobs:
 
             | Your machine | File |
             | --- | --- |
-            | Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.exe` (or the `.zip`) |
-            | Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.exe` (or the `.zip`) |
+            | Windows x64 — **most PCs are x64** | `mwri-drop-windows-x64.exe` (or the `.zip`) |
+            | Windows on ARM | `mwri-drop-windows-arm64.exe` (or the `.zip`) |
             | macOS (Intel **or** Apple Silicon) | `mwri-drop-universal-apple-darwin.tar.gz` |
             | Linux x86_64 (any distro) | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` |
             | Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
             | Android 8.0+ | `mwri-drop-${{ inputs.tag }}-debug.apk` |
+
+            Not sure which Windows file? On Windows 11: *Settings → System → About →
+            System type* says "x64-based processor" or "ARM-based processor". On
+            Windows 10: *Settings → System → About*, same field.
 
             The Windows `.exe` files are also inside their `.zip`, for anyone whose
             browser would rather not hand over an executable directly. Each
@@ -247,16 +267,22 @@ jobs:
 
             ### Verify the download
 
-            These builds are unsigned, so check the hash:
+            No platform trusts these builds yet (see the notes below), so check the
+            hash:
 
             ```bash
             sha256sum -c SHA256SUMS.txt        # Linux
             shasum -a 256 -c SHA256SUMS.txt    # macOS
-            certutil -hashfile mwri-drop-x86_64-pc-windows-msvc.exe SHA256   # Windows
+            certutil -hashfile mwri-drop-windows-x64.exe SHA256   # Windows
             ```
 
             **Windows will also show a SmartScreen warning** ("Windows protected
             your PC") because the binary is not signed. *More info → Run anyway.*
+
+            **The Windows builds link the C runtime statically**, so they start on a
+            machine with no Visual C++ redistributable installed. If a build ever
+            fails to start with `0xC0000135`, that is the bug — report it rather than
+            installing anything.
 
             ### Quick start
 
@@ -275,10 +301,18 @@ jobs:
 
             ### This is a beta — read before testing
 
-            * **macOS binaries are unsigned.** Gatekeeper blocks the first launch.
-              Either right-click → Open, or run
-              `xattr -d com.apple.quarantine ./mwri-drop`, then
-              System Settings → Privacy & Security → *Open Anyway*.
+            * **macOS binaries are ad-hoc signed and not notarized.** Both slices
+              carry an ad-hoc signature, which makes the binary internally valid but
+              is not something Gatekeeper trusts, so the first launch is still
+              blocked. Clear the quarantine bit and then allow it:
+
+              ```bash
+              xattr -d com.apple.quarantine ./mwri-drop
+              ```
+
+              then double-click it and use System Settings → Privacy & Security →
+              *Open Anyway*. Without a Developer ID certificate there is nothing
+              more that can be done here.
             * **Android is debug-signed.** Installable and testable, but not
               distributable, and a later signed release cannot update over it
               without an uninstall.

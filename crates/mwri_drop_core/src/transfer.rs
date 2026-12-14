@@ -40,6 +40,13 @@ pub const DEFAULT_STREAMS: usize = 4;
 /// How many times a single chunk is retried before the transfer fails.
 pub const CHUNK_RETRIES: u32 = 3;
 
+/// How long a receiver will spend telling a sender why it gave up.
+///
+/// Deliberately short: this happens on the failure path, and a peer that has
+/// already died must not be able to stall the shutdown for the full transfer
+/// deadline.
+pub const ERROR_NOTICE_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Payload ceiling for a data frame: 8 bytes of indices + 32-byte digest + chunk.
 const CHUNK_FRAME_OVERHEAD: usize = 40;
 
@@ -539,6 +546,12 @@ where
     S: AsyncRead + Unpin,
 {
     let f = frame::read_frame(stream, deadline).await?;
+    // A peer that stops mid-transfer says why in an ERROR frame. Treating that
+    // as "wrong frame type" would turn "destination is not writable" into a
+    // bare EOF the user cannot act on, so unwrap it first.
+    if f.frame_type == FrameType::Error {
+        return Err(peer_error(&f.payload));
+    }
     if f.frame_type != want {
         return Err(Error::Protocol(format!(
             "expected {}, got {}",
@@ -547,6 +560,47 @@ where
         )));
     }
     Ok(f.payload)
+}
+
+/// Decode an `ERROR` frame payload into an error the user can read.
+///
+/// The framed message has a `code`, a human `message` and whether the peer
+/// thinks the transfer can be resumed; all three are the receiver's knowledge,
+/// not ours, so they are passed through verbatim.
+pub fn peer_error(payload: &[u8]) -> Error {
+    match serde_json::from_slice::<ErrorMsg>(payload) {
+        Ok(m) => Error::PeerError {
+            code: m.code,
+            message: m.message,
+            resumable: m.resumable,
+        },
+        Err(e) => Error::Protocol(format!(
+            "peer sent an ERROR frame that does not decode ({e}); {} bytes",
+            payload.len()
+        )),
+    }
+}
+
+/// Best-effort: tell the sender why this transfer is about to fail.
+///
+/// Only valid *after* the manifest has been acknowledged, because before that
+/// the sender is still waiting for a frame of its own and an unexpected ERROR
+/// would itself be a protocol violation. Every failure here is swallowed: the
+/// original error is the one that matters, and the peer may already be gone.
+pub(crate) async fn send_error_notice<S>(control: &mut S, e: &Error)
+where
+    S: AsyncWrite + Unpin,
+{
+    let msg = ErrorMsg {
+        code: error_code(e).into(),
+        message: e.to_string(),
+        resumable: e.is_resumable(),
+    };
+    let _ = tokio::time::timeout(
+        ERROR_NOTICE_DEADLINE,
+        send_json(control, FrameType::Error, &msg, ERROR_NOTICE_DEADLINE),
+    )
+    .await;
 }
 
 fn tune_tcp(s: &TcpStream) {
@@ -677,9 +731,11 @@ where
     let mack: ManifestAckMsg = serde_json::from_slice(&ack_raw)
         .map_err(|e| Error::Protocol(format!("bad MANIFEST_ACK: {e}")))?;
     if !mack.accepted {
+        // The receiver's own words, verbatim: it is the only side that knows
+        // whether a human said no, or nothing was asked at all.
+        let why = mack.reason.unwrap_or_else(|| "no reason given".into());
         return Err(Error::Other(format!(
-            "receiver declined the transfer: {}",
-            mack.reason.unwrap_or_else(|| "no reason given".into())
+            "the receiver declined the transfer: {why}"
         )));
     }
 
@@ -1049,7 +1105,12 @@ where
     if !cfg.auto_accept && !confirm(&manifest) {
         let ack = ManifestAckMsg {
             accepted: false,
-            reason: Some("declined by receiver".into()),
+            // "declined by receiver" made the sender print
+            // "receiver declined the transfer: declined by receiver". Say
+            // something the recipient can act on instead.
+            reason: Some(
+                "not accepted at the receiver's prompt; use --yes to accept unattended".into(),
+            ),
             data_port: 0,
             data_token: String::new(),
             streams: 0,
@@ -1060,7 +1121,14 @@ where
     }
 
     // Only now, with consent given, may anything touch the destination.
-    prepare_destination(&plan, &cfg.out_dir)?;
+    //
+    // A failure here happens after the manifest was read, so the sender is
+    // waiting for MANIFEST_ACK: without an explicit ERROR it would only ever
+    // see the connection drop and report "early eof".
+    if let Err(e) = prepare_destination(&plan, &cfg.out_dir) {
+        send_error_notice(control, &e).await;
+        return Err(e);
+    }
 
     let token: [u8; 32] = rand::random();
     let ack = ManifestAckMsg {
@@ -1155,7 +1223,43 @@ pub async fn receive_on(
     progress: Arc<Progress>,
     confirm: impl Fn(&ManifestMsg) -> bool + Send + Sync + 'static,
 ) -> Result<ReceiveReport> {
-    let (mut control, peer) = listener.accept().await.map_err(Error::Io)?;
+    let (control, peer) = listener.accept().await.map_err(Error::Io)?;
+    receive_control(control, peer, &cfg, progress, &confirm).await
+}
+
+/// Serve transfer after transfer on the same listener, until the process is
+/// interrupted.
+///
+/// A receiver that exits after one transfer makes the *second* send fail with
+/// "connection refused", and the user has to restart the receiver and read out
+/// a new code. The pairing code therefore stays valid for the lifetime of the
+/// process: it gates the first pairing, and nothing was restarted in between.
+///
+/// A failed transfer is reported and the receiver keeps serving; only an error
+/// on the listener itself (which means it can never accept again) ends the
+/// loop.
+pub async fn receive_loop(
+    listener: TcpListener,
+    cfg: ReceiveConfig,
+    confirm: impl Fn(&ManifestMsg) -> bool + Send + Sync,
+    mut on_result: impl FnMut(Result<ReceiveReport>),
+) -> Result<()> {
+    loop {
+        let (control, peer) = listener.accept().await.map_err(Error::Io)?;
+        let progress = Progress::new(0, 0);
+        let result = receive_control(control, peer, &cfg, progress, &confirm).await;
+        on_result(result);
+    }
+}
+
+/// One transfer, on a control connection that has already been accepted.
+async fn receive_control(
+    mut control: TcpStream,
+    peer: SocketAddr,
+    cfg: &ReceiveConfig,
+    progress: Arc<Progress>,
+    confirm: &(impl Fn(&ManifestMsg) -> bool + Send + Sync),
+) -> Result<ReceiveReport> {
     tune_tcp(&control);
     info!(%peer, "control connection accepted");
 
@@ -1172,7 +1276,7 @@ pub async fn receive_on(
         .map_err(Error::Io)?;
     let data_port = data_listener.local_addr().map_err(Error::Io)?.port();
 
-    let session = receiver_negotiate(&mut control, &cfg, &confirm, data_port).await?;
+    let session = receiver_negotiate(&mut control, cfg, confirm, data_port).await?;
     let ReceiverSession { plan, token } = session;
 
     // ---- data phase ----
@@ -1229,11 +1333,21 @@ pub async fn receive_on(
         }
     }
     if let Some(e) = first_err {
+        // The data phase failed after the manifest was acknowledged, so the
+        // sender is waiting on the control channel for FILE_DONE or
+        // TRANSFER_COMPLETE. Say why instead of hanging up on it.
+        send_error_notice(&mut control, &e).await;
         return Err(e);
     }
 
     // ---- whole-file verification ----
-    let received = receiver_verify(&mut control, &state, &cfg).await?;
+    let received = match receiver_verify(&mut control, &state, cfg).await {
+        Ok(r) => r,
+        Err(e) => {
+            send_error_notice(&mut control, &e).await;
+            return Err(e);
+        }
+    };
     let bytes_received = state.bytes_written.load(Ordering::Relaxed);
     Ok(ReceiveReport {
         files: received,
@@ -1250,6 +1364,14 @@ fn error_code(e: &Error) -> &'static str {
         Error::Timeout(_) => "timeout",
         Error::DiskFull { .. } => "disk_full",
         Error::DestinationBusy { .. } => "destination_busy",
+        Error::SourceChanged { .. } => "source_changed",
+        Error::Cancelled => "cancelled",
+        // A filesystem error the receiver could not attribute any more
+        // precisely: a read-only directory, a full volume that did not report
+        // ENOSPC, a path the OS refuses. It has to be distinguishable from
+        // `internal`, which means "a bug", so the sender can tell the user
+        // something actionable.
+        Error::Io(_) | Error::IoAt { .. } => "io_error",
         _ => "internal",
     }
 }
@@ -1297,6 +1419,19 @@ fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan
     let mut alloc = NameAllocator::new(cfg.host_os);
     alloc.seed(existing);
 
+    // Windows enforces MAX_PATH unless the machine has opted into long paths.
+    // A file written past that limit *exists* but is invisible to normal Win32
+    // APIs (Explorer, .NET's File.Exists), which is worse than refusing or
+    // shortening. One cap for the whole transfer keeps two files from the same
+    // source folder in the same destination folder after shortening.
+    let out_dir_len = pathsafe::projected_path_len(&cfg.out_dir);
+    let dir_cap = if cfg.host_os == HostOs::Windows {
+        let rel_paths: Vec<&str> = manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+        pathsafe::windows_dir_component_cap(&rel_paths, out_dir_len)?
+    } else {
+        usize::MAX
+    };
+
     let mut files = Vec::with_capacity(manifest.files.len());
     let mut total: u64 = 0;
 
@@ -1306,21 +1441,56 @@ fn build_plan(manifest: &ManifestMsg, cfg: &ReceiveConfig) -> Result<ReceivePlan
         // Every component except the last must already be a directory; the
         // last one is the file and goes through sanitizing + allocation.
         let mut dir_path = cfg.out_dir.clone();
+        let mut dir_reasons: Vec<pathsafe::RenameReason> = Vec::new();
+        let mut dirs_shortened = false;
+        let mut path_len = out_dir_len;
         for c in &comps[..comps.len() - 1] {
-            let s = pathsafe::sanitize_component(c, cfg.host_os);
+            let mut s = pathsafe::sanitize_component(c, cfg.host_os);
+            if s.result.len() > dir_cap {
+                let from = s.result.len();
+                s.result = pathsafe::shorten_component(&s.result, dir_cap);
+                s.reasons.push(pathsafe::RenameReason::PathTooLong {
+                    from,
+                    to: s.result.len(),
+                });
+                dirs_shortened = true;
+            }
+            path_len += 1 + s.result.len();
             dir_path.push(&s.result);
+            dir_reasons.extend(s.reasons);
         }
         let original_name = comps
             .last()
             .expect("validate_relative guarantees one")
             .clone();
         let sanitized = pathsafe::sanitize_component(&original_name, cfg.host_os);
-        let (final_name, collision_reasons) = alloc.allocate(&sanitized.result);
+        // What the projection above leaves for this file's name — including the
+        // room the partial file and its sidecar need.
+        let name_budget = if cfg.host_os == HostOs::Windows {
+            let budget = pathsafe::WINDOWS_MAX_FINAL_PATH.saturating_sub(path_len + 1);
+            if budget < 12 {
+                return Err(Error::Other(format!(
+                    "destination path for {} is too deep for Windows: no room is left for a \
+                     file name under {} bytes; choose a shorter --out directory",
+                    mf.rel_path,
+                    pathsafe::WINDOWS_MAX_PATH
+                )));
+            }
+            budget
+        } else {
+            usize::MAX
+        };
+        let (final_name, collision_reasons) = alloc.allocate_within(&sanitized.result, name_budget);
 
         let mut reasons: Vec<String> = sanitized.reasons.iter().map(|r| r.to_string()).collect();
         reasons.extend(collision_reasons.iter().map(|r| r.to_string()));
+        reasons.extend(dir_reasons.iter().map(|r| r.to_string()));
         let renamed_from = if final_name != original_name {
             Some(original_name.clone())
+        } else if dirs_shortened {
+            // The file kept its own name but its directory was shortened; log
+            // the path the sender used so the entry means something.
+            Some(mf.rel_path.clone())
         } else {
             None
         };
@@ -1777,6 +1947,153 @@ mod tests {
     fn empty_transfer_is_complete() {
         let p = Progress::new(0, 0);
         assert_eq!(p.snapshot().fraction(), 1.0);
+    }
+
+    #[test]
+    fn error_frame_round_trips_to_a_readable_error() {
+        let msg = ErrorMsg {
+            code: "internal".into(),
+            message: "i/o error at /out/a.bin.mwridrop-partial: Access is denied. (os error 5)"
+                .into(),
+            resumable: true,
+        };
+        let payload = serde_json::to_vec(&msg).unwrap();
+
+        let e = peer_error(&payload);
+        let text = e.to_string();
+        // The point of the frame: the sender repeats the receiver's reason
+        // instead of inventing one from a dropped connection.
+        assert!(text.contains("receiver error (internal)"), "{text}");
+        assert!(text.contains("Access is denied"), "{text}");
+        assert!(text.contains("mwridrop-partial"), "{text}");
+        // The peer's own resumability verdict is carried through.
+        assert!(e.is_resumable());
+
+        let not_resumable = serde_json::to_vec(&ErrorMsg {
+            code: "unsafe_path".into(),
+            message: "unsafe path rejected: ../x".into(),
+            resumable: false,
+        })
+        .unwrap();
+        assert!(!peer_error(&not_resumable).is_resumable());
+    }
+
+    #[test]
+    fn undecodable_error_frame_is_a_protocol_error() {
+        // A hostile or truncated ERROR frame must not panic or be mistaken for
+        // a usable reason.
+        let e = peer_error(b"not json");
+        assert!(matches!(e, Error::Protocol(_)), "{e}");
+        assert!(!e.is_resumable());
+    }
+
+    fn windows_cfg(out: PathBuf) -> ReceiveConfig {
+        ReceiveConfig {
+            code: PairingCode::parse("123456").unwrap(),
+            out_dir: out,
+            streams: 1,
+            deadline: Duration::from_secs(5),
+            auto_accept: true,
+            device_name: "plan-test".into(),
+            host_os: HostOs::Windows,
+        }
+    }
+
+    fn manifest_with(rel: &str, size: u64) -> ManifestMsg {
+        ManifestMsg {
+            transfer_id: "0123456789abcdef".into(),
+            files: vec![ManifestFile {
+                rel_path: rel.to_string(),
+                size,
+                mtime_unix_nanos: None,
+                mode: None,
+                chunk_size: CHUNK_SIZE,
+                chunk_count: ChunkPlan::new(size).count(),
+                digest: Digest::of(b"data").to_hex(),
+            }],
+        }
+    }
+
+    /// A deep tree must land *inside* MAX_PATH on Windows, with the rename
+    /// reported — the sender's path would otherwise be written and then be
+    /// unreachable through normal Windows APIs.
+    #[test]
+    fn windows_deep_tree_is_shortened_below_max_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = format!(
+            "{}/{}/{}/payload.bin",
+            "d".repeat(90),
+            "e".repeat(90),
+            "f".repeat(90)
+        );
+        let manifest = manifest_with(&rel, 4);
+
+        let plan = build_plan(&manifest, &windows_cfg(dir.path().to_path_buf())).unwrap();
+        let f = &plan.files[0];
+
+        let final_len = f.final_path.to_string_lossy().len();
+        assert!(
+            final_len <= pathsafe::WINDOWS_MAX_FINAL_PATH,
+            "final path is {final_len} bytes ({}), over {}",
+            f.final_path.display(),
+            pathsafe::WINDOWS_MAX_FINAL_PATH
+        );
+        // The sidecars are written before the rename, so they must fit too.
+        assert!(
+            f.partial_path.to_string_lossy().len() < pathsafe::WINDOWS_MAX_PATH,
+            "partial path over MAX_PATH: {}",
+            f.partial_path.display()
+        );
+        assert!(
+            f.manifest_path.to_string_lossy().len() < pathsafe::WINDOWS_MAX_PATH,
+            "manifest path over MAX_PATH: {}",
+            f.manifest_path.display()
+        );
+
+        // Shortening is visible, never silent.
+        let reason = f.rename_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("MAX_PATH"),
+            "no reason recorded: {reason:?}"
+        );
+        assert_eq!(
+            f.renamed_from.as_deref(),
+            Some(rel.as_str()),
+            "the original path must be reported"
+        );
+        // The readable tail of the name survives, so the file is recognisable.
+        assert!(
+            f.final_name.ends_with(".bin") || f.final_name.contains('.'),
+            "final name {} lost its extension",
+            f.final_name
+        );
+    }
+
+    /// The same deep tree on a non-Windows receiver is left alone: MAX_PATH is
+    /// a Windows rule, not a protocol rule.
+    #[test]
+    fn non_windows_receiver_keeps_deep_paths_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = format!(
+            "{}/{}/{}/payload.bin",
+            "d".repeat(90),
+            "e".repeat(90),
+            "f".repeat(90)
+        );
+        let manifest = manifest_with(&rel, 4);
+        let mut cfg = windows_cfg(dir.path().to_path_buf());
+        cfg.host_os = HostOs::Linux;
+
+        let plan = build_plan(&manifest, &cfg).unwrap();
+        let f = &plan.files[0];
+        assert_eq!(f.final_name, "payload.bin");
+        assert!(f.renamed_from.is_none(), "nothing was renamed");
+        assert!(
+            f.final_path
+                .to_string_lossy()
+                .ends_with(&rel.replace('/', "\\"))
+                || f.final_path.to_string_lossy().ends_with(&rel)
+        );
     }
 
     #[test]

@@ -16,7 +16,12 @@ path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
 mwri_drop_core = { version = "0.1.0-beta.1", path = "../mwri_drop_core" }
-uniffi = { version = "0.28", features = ["cli"] }
+# `tokio` is not optional: the exported `send`/`receive` are `async`, and UniFFI
+# must enter a Tokio runtime context before polling them. Without this feature
+# the first `tokio::spawn`/`TcpListener::bind` inside those bodies panics with
+# "there is no reactor running", which on Android is a SIGABRT that kills the
+# whole app process instead of raising a Kotlin exception.
+uniffi = { version = "0.28", features = ["cli", "tokio"] }
 tokio.workspace = true
 serde.workspace = true
 tracing.workspace = true

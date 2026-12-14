@@ -1,0 +1,16 @@
+# Per-target build flags. Deliberately scoped to the MSVC targets instead of
+# using global `[build] rustflags`: a global flag would also be applied to the
+# host, where build scripts and proc macros must keep using the default CRT.
+#
+# `+crt-static` links the C runtime into the executable instead of importing
+# `VCRUNTIME140.dll`. Without it, the published .exe fails to start on a machine
+# that has no VC++ 2015-2022 redistributable: the loader reports 0xC0000135 and
+# the program never runs, so the user sees nothing at all.
+#
+# These targets cannot be produced on a GNU/Linux or MinGW host, so the flag is
+# verified after release (see docs/RELEASE.md) by checking the import table.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

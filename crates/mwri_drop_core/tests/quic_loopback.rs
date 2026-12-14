@@ -182,6 +182,42 @@ async fn quic_rejects_a_wrong_pairing_code() {
     );
 }
 
+/// The QUIC path must report a destination failure the same way the TCP path
+/// does: with the receiver's reason, not with a bare stream reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_unwritable_destination_reaches_the_sender_as_a_reason() {
+    let fx = Fixture::new();
+    fx.write("a.bin", b"payload");
+    // A directory on the partial-file path: the receiver fails after the
+    // manifest has been read and accepted.
+    std::fs::create_dir(fx.dst.path().join("a.bin.mwridrop-partial")).unwrap();
+
+    let code = PairingCode::parse("868686").unwrap();
+    let receiver = quic::bind("127.0.0.1:0".parse().unwrap()).expect("bind");
+    let addr = receiver.local_addr();
+    let rcfg = receive_cfg(code.clone(), fx.dst.path(), 1);
+    let recv = tokio::spawn(async move {
+        quic::receive_on(receiver, rcfg, Progress::new(1, 1), |_| true).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let err = quic::send_to(addr, fx.sources(), send_cfg(code, 1), Progress::new(1, 1))
+        .await
+        .expect_err("an unwritable destination must fail the transfer");
+    let _ = recv.await;
+
+    let text = err.to_string();
+    assert!(
+        text.contains("receiver error"),
+        "the sender must surface the receiver's reason, got: {text}"
+    );
+    assert!(
+        !text.to_lowercase().contains("eof"),
+        "the sender is still reporting a bare EOF: {text}"
+    );
+}
+
 fn walk(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

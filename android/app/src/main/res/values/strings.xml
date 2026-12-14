@@ -20,6 +20,9 @@
     <string name="notif_channel_desc">Progress of an active file transfer</string>
     <string name="notif_title">Transferring</string>
     <string name="notif_preparing">Preparing…</string>
+    <!-- A separate, dismissible notification posted after the transfer stopped,
+         because the progress notification is removed with the foreground state. -->
+    <string name="notif_failed_title">Transfer failed</string>
 
     <string name="rename_notice">Some names were changed to be valid on this device; see the log.</string>
 </resources>

@@ -59,19 +59,23 @@ physical device — is recorded in [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
 
 | Your machine | File |
 | --- | --- |
-| Windows x64 | `mwri-drop-x86_64-pc-windows-msvc.zip` |
-| Windows on ARM | `mwri-drop-aarch64-pc-windows-msvc.zip` |
+| Windows x64 (most PCs) | `mwri-drop-windows-x64.zip` |
+| Windows on ARM | `mwri-drop-windows-arm64.zip` |
 | macOS (Intel **or** Apple Silicon) | `mwri-drop-universal-apple-darwin.tar.gz` |
 | Linux x86_64 (any distro) | `mwri-drop-x86_64-unknown-linux-musl.tar.gz` |
 | Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
 | Android 8.0+ | the `.apk` |
 
 Each archive holds a single `mwri-drop` binary. Linux builds are static musl,
-so they run on any distribution without matching a glibc version.
+so they run on any distribution without matching a glibc version. Windows
+builds link the C runtime statically too, so they start on a machine with no
+Visual C++ redistributable ([details](docs/RELEASE.md)).
 
-**The beta is unsigned.** macOS Gatekeeper blocks the first launch: right-click
-→ *Open*, or `xattr -d com.apple.quarantine ./mwri-drop`. The Android APK is
-debug-signed. Neither is a bug; both are stated in the release notes.
+**The beta is not signed by anyone you can verify.** Windows SmartScreen warns
+that the `.exe` is unsigned — *More info → Run anyway*. macOS Gatekeeper blocks
+the first launch: right-click → *Open*, or
+`xattr -d com.apple.quarantine ./mwri-drop`. The Android APK is debug-signed.
+None of this is a bug; all of it is stated in the release notes.
 
 ### From source
 
@@ -111,6 +115,11 @@ mwri-drop receiver
 
 It advertises itself over mDNS (`_mwridrop._tcp.local`) so a sender on the
 same network can find it automatically.
+
+It keeps serving: after each finished transfer it prints
+`Ready for the next transfer...` and stays listening, with the same pairing
+code, until you press Ctrl-C. A second send does not need a fresh code or a
+restarted receiver.
 
 ### Send
 
@@ -204,8 +213,13 @@ numbers. Full detail in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 - **Android emulator** sits behind NAT, so desktop↔emulator cells are marked
   `emulator-limited` in the test matrix and are verified on a real device by
   the manual checklist instead.
-- **Windows long paths**: names are kept within `MAX_PATH` unless the OS has
-  long paths enabled.
+- **Windows long paths**: every destination path, including the
+  `.mwridrop-partial` sidecar, is kept under the 260-character `MAX_PATH` —
+  always, whether or not the machine has enabled long paths. Directory
+  components that would not fit are shortened with a short hash suffix (so two
+  long sibling folders never merge) and the rename is reported. The alternative
+  was writing a file that exists but that Explorer and most Windows APIs cannot
+  open.
 
 ## Repository layout
 

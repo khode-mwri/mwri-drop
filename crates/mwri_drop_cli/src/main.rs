@@ -6,6 +6,7 @@
 //! lives in `mwri_drop_core`, which is also what the Android app uses — so
 //! the CLI and the phone cannot drift apart.
 
+use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +42,8 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Receive files from a sender on the same network.
+    ///
+    /// Stays listening after each transfer (same pairing code) until interrupted.
     Receive(ReceiveArgs),
     /// Send files to a receiver on the same network.
     Send(SendArgs),
@@ -105,7 +108,52 @@ fn parse_transport(s: &str) -> Result<Transport, String> {
     s.parse::<Transport>()
 }
 
+/// Shown when the binary is started with no arguments at all.
+///
+/// Kept in one place, and asserted by a unit test, because it is the first thing
+/// a Windows user sees: double-clicking `mwri-drop.exe` starts a console that
+/// disappears the moment the process exits, so a stack of clap's usage error on
+/// stderr is read by nobody.
+const GETTING_STARTED: &str = "\
+mwri-drop - transfer very large files between devices on the same network.
+
+  Receive   mwri-drop receive --out ./
+            prints an address, a 6-digit pairing code and a QR code
+
+  Send      mwri-drop send ./movie.mkv --to 192.168.1.42:47820
+            asks for the pairing code the receiver printed
+
+Both devices must be on the same Wi-Fi network.
+Run \"mwri-drop --help\" for every flag, or \"mwri-drop receive --help\" and
+\"mwri-drop send --help\" for one side at a time.
+";
+
+/// The "double-clicked the exe" path.
+///
+/// Writes to **stdout**, not stderr: this is the requested information, not an
+/// error. When stdout is a terminal, wait for Enter so the console window stays
+/// open long enough to read; when it is a pipe or a file there is nobody to
+/// wait for, so exit immediately (and exit 0 either way).
+fn getting_started() -> ExitCode {
+    println!("{GETTING_STARTED}");
+
+    let mut stdout = std::io::stdout();
+    if stdout.is_terminal() {
+        println!("Press Enter to exit...");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
+    // Anything at all - including `--help` and a usage error - is clap's job
+    // and must keep its own exit codes. Only the bare invocation is special.
+    if std::env::args_os().len() == 1 {
+        return getting_started();
+    }
+
     let cli = Cli::parse();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -199,7 +247,6 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
         print_ready(addr, &code);
     }
 
-    let progress = Progress::new(0, 0);
     let out_for_confirm = out_dir.clone();
     let auto_yes = args.yes;
     let json = args.common.json;
@@ -214,41 +261,53 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
         host_os: mwri_drop_core::pathsafe::HostOs::current(),
     };
 
-    let report = match (tcp_listener, quic_endpoint) {
-        (Some(listener), _) => {
-            transfer::receive_on(listener, cfg, Arc::clone(&progress), move |manifest| {
-                if auto_yes {
-                    return true;
-                }
-                confirm_transfer(manifest, &out_for_confirm, json)
-            })
-            .await?
+    let confirm = move |manifest: &transfer::ManifestMsg| {
+        if auto_yes {
+            return true;
         }
+        confirm_transfer(manifest, &out_for_confirm, json)
+    };
+    let print_report = move |result: Result<transfer::ReceiveReport, Error>| match result {
+        Ok(report) => report_received(&report, json),
+        Err(e) => {
+            // A failed transfer does not end the receiver: the sender may have
+            // been the wrong one, or its destination problem may be fixable.
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"event": "error", "message": e.to_string()})
+                );
+            } else {
+                eprintln!("mwri-drop: {e}");
+                println!();
+                println!("Ready for the next transfer... (Ctrl-C to stop)");
+            }
+        }
+    };
+
+    // Serve until the process is interrupted. `advertiser` stays alive for the
+    // whole lifetime of the process on purpose: a receiver that stops answering
+    // mDNS after one transfer is invisible to the second sender.
+    match (tcp_listener, quic_endpoint) {
+        (Some(listener), _) => transfer::receive_loop(listener, cfg, confirm, print_report).await?,
         (_, Some(endpoint)) => {
-            mwri_drop_core::quic::receive_on(
-                endpoint,
-                cfg,
-                Arc::clone(&progress),
-                move |manifest| {
-                    if auto_yes {
-                        return true;
-                    }
-                    confirm_transfer(manifest, &out_for_confirm, json)
-                },
-            )
-            .await?
+            mwri_drop_core::quic::receive_loop(endpoint, cfg, confirm, print_report).await?
         }
         _ => {
             return Err(Error::Other(
                 "internal error: no endpoint bound for the chosen transport".into(),
             ))
         }
-    };
+    }
 
     if let Some(a) = advertiser {
         a.shutdown();
     }
+    Ok(())
+}
 
+/// Print what a completed transfer produced, in either output mode.
+fn report_received(report: &transfer::ReceiveReport, json: bool) {
     if json {
         let files: Vec<_> = report
             .files
@@ -270,27 +329,28 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), Error> {
                 "files": files,
             })
         );
-    } else {
-        println!(
-            "\nTransfer complete: {} file(s), {}",
-            report.files.len(),
-            human_bytes(report.bytes_received)
-        );
-        for f in &report.files {
-            if let Some(from) = &f.renamed_from {
-                println!(
-                    "  renamed {} -> {} ({})",
-                    from,
-                    f.final_path.display(),
-                    f.rename_reason.as_deref().unwrap_or("collision")
-                );
-            } else {
-                println!("  {}", f.final_path.display());
-            }
-        }
+        return;
     }
 
-    Ok(())
+    println!(
+        "\nTransfer complete: {} file(s), {}",
+        report.files.len(),
+        human_bytes(report.bytes_received)
+    );
+    for f in &report.files {
+        if let Some(from) = &f.renamed_from {
+            println!(
+                "  renamed {} -> {} ({})",
+                from,
+                f.final_path.display(),
+                f.rename_reason.as_deref().unwrap_or("collision")
+            );
+        } else {
+            println!("  {}", f.final_path.display());
+        }
+    }
+    println!();
+    println!("Ready for the next transfer... (Ctrl-C to stop)");
 }
 
 fn print_ready(addr: SocketAddr, code: &PairingCode) {
@@ -337,7 +397,6 @@ fn confirm_transfer(
     );
     println!("Destination: {}", out_dir.display());
     print!("Accept? [y/N] ");
-    use std::io::Write;
     let _ = std::io::stdout().flush();
 
     let mut line = String::new();
@@ -488,7 +547,6 @@ async fn resolve_target(args: &SendArgs, json: bool) -> Result<SocketAddr, Error
                 println!("  [{}] {} at {}", i + 1, p.name, p.addr);
             }
             print!("Which one? [1-{}] ", peers.len());
-            use std::io::Write;
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             std::io::stdin()
@@ -507,17 +565,30 @@ fn parse_addr(s: &str) -> Result<SocketAddr, Error> {
     if let Ok(a) = s.parse::<SocketAddr>() {
         return Ok(a);
     }
-    // Accept "host:port" with a hostname by trying to resolve it.
+    // Not a literal `ip:port`. Two quite different things can be wrong, and the
+    // message must not blame the wrong one: `to_socket_addrs` reports a missing
+    // port and a name it cannot resolve with the same opaque "invalid socket
+    // address", which tells the user neither what is wrong nor what to type.
+    if !s.contains(':') {
+        return Err(Error::Other(format!(
+            "--to {s:?} has no port.\n\
+             Write it as host:port, e.g. --to 192.168.1.42:47820."
+        )));
+    }
     use std::net::ToSocketAddrs;
-    s.to_socket_addrs()
-        .map_err(|e| Error::Other(format!("cannot resolve {s:?}: {e}")))?
-        .next()
-        .ok_or_else(|| Error::Other(format!("{s:?} resolved to nothing")))
+    match s.to_socket_addrs() {
+        Ok(mut addrs) => addrs
+            .next()
+            .ok_or_else(|| Error::Other(format!("{s:?} resolved to no address"))),
+        Err(e) => Err(Error::Other(format!(
+            "cannot resolve the host in {s:?}: {e}\n\
+             Check the name, or use the address the receiver printed."
+        ))),
+    }
 }
 
 fn prompt_code() -> Result<String, Error> {
     print!("Pairing code shown on the receiver: ");
-    use std::io::Write;
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     std::io::stdin()
@@ -603,5 +674,29 @@ mod tests {
     #[test]
     fn parse_addr_rejects_junk() {
         assert!(parse_addr("not a host").is_err());
+    }
+
+    #[test]
+    fn parse_addr_without_port_says_so() {
+        // The old message ("invalid socket address") blamed address syntax for
+        // what is usually a forgotten port, and said nothing actionable.
+        let err = parse_addr("not-a-host").unwrap_err().to_string();
+        assert!(err.contains("no port"), "unhelpful message: {err}");
+        assert!(err.contains("host:port"), "should show the shape: {err}");
+    }
+
+    #[test]
+    fn getting_started_names_both_subcommands() {
+        // This constant is the entire output of a double-clicked exe, so a
+        // rename of a subcommand must not silently leave it wrong.
+        assert!(GETTING_STARTED.contains("mwri-drop receive"));
+        assert!(GETTING_STARTED.contains("mwri-drop send"));
+        assert!(GETTING_STARTED.contains("--help"));
+        // Windows consoles frequently run a non-UTF-8 code page; a friendly
+        // message that renders as mojibake is not friendly.
+        assert!(
+            GETTING_STARTED.is_ascii(),
+            "the getting-started text must stay ASCII"
+        );
     }
 }

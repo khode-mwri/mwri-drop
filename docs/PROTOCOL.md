@@ -287,6 +287,15 @@ the receiver treats it as a new transfer.
 
 `ERROR` carries `{"code": "...", "message": "...", "resumable": true|false}`.
 
+**A receiver that fails after it has already acknowledged the manifest must send
+`ERROR` before closing the connection.** Dropping the socket silently leaves
+the sender able to report only an unexpected EOF, which is unactionable: the
+receiver is the only side that knows the destination was read-only, or that a
+path was refused. Implementations should send it best-effort with a short
+deadline so that a peer which is already gone cannot stall shutdown, and the
+sender must treat `ERROR` arriving where another frame was expected as that
+error rather than as a protocol violation.
+
 | Code | Meaning | Resumable |
 | --- | --- | --- |
 | `unsupported_version` | Major version mismatch | no |
@@ -295,6 +304,7 @@ the receiver treats it as a new transfer.
 | `unsafe_path` | Path failed validation | no |
 | `disk_full` | Out of space mid-transfer | yes |
 | `destination_busy` | File locked by antivirus/indexer | yes |
+| `io_error` | Receiver could not read or write a path (read-only directory, refused path, volume full without ENOSPC) | yes |
 | `source_changed` | Source file mutated during transfer | yes |
 | `timeout` | Peer exceeded a deadline | yes |
 | `cancelled` | Either side cancelled | yes |

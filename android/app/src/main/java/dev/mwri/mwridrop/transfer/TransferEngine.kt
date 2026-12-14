@@ -57,6 +57,26 @@ object TransferEngine {
             SafSource(context, uri, name)
         }
 
+        // `SourceFileProvider::size` is a *non-fallible* method on the Rust side
+        // (`fn size(&self) -> u64`), so a Kotlin throw is reported to the core as
+        // an unexpected callback error and the core panics; with `panic = "abort"`
+        // that is a process kill, not an exception the UI could catch. Anything
+        // the provider cannot size is therefore rejected here, before a single
+        // provider crosses the FFI boundary.
+        //
+        // The same check exists inside [SafSource.size] as a defensive `require`.
+        // It is written twice on purpose: this copy is the one that makes the
+        // failure legible, and that copy is the one that stops a future caller
+        // who bypasses this path from aborting the process.
+        val unsized = sources.filter { it.resolvedSize < 0 }.map { it.relPath() }
+        if (unsized.isNotEmpty()) {
+            throw IllegalStateException(
+                "cannot send ${unsized.joinToString(", ")}: this device reports no size " +
+                    "for those files, and the transfer needs the size up front. " +
+                    "Open them through the system file picker instead.",
+            )
+        }
+
         val listener = object : ProgressListener {
             override fun onProgress(update: ProgressUpdate) {
                 onProgress(update.bytesDone.toLong(), update.bytesTotal.toLong())
@@ -84,7 +104,8 @@ object TransferEngine {
      * The core writes into an app-owned directory so that atomic rename and
      * the sidecar resume manifest work on a real filesystem; MediaStore has no
      * rename. Files are then inserted into `Downloads/mwri-drop` and the
-     * staging copy is removed.
+     * staging copy is removed — but only once *every* file is safely published,
+     * because until then the staging copy is the only copy that exists.
      */
     suspend fun receive(
         context: Context,
@@ -117,10 +138,27 @@ object TransferEngine {
             throw e
         }
 
-        // Publish each file, then clear the staging area.
-        received.forEach { file ->
-            MediaStorePublisher.publish(context, File(file.finalPath), file.relPath)
+        // Publish each file. A publish that returns null means nothing was
+        // written to Downloads, and the staging copy is all the user has.
+        val failed = received.mapNotNull { file ->
+            val published = MediaStorePublisher.publish(
+                context,
+                File(file.finalPath),
+                file.relPath,
+            )
+            if (published == null) file.relPath else null
         }
+
+        if (failed.isNotEmpty()) {
+            throw IllegalStateException(
+                "received ${received.size} file(s), but ${failed.size} could not be " +
+                    "published to Downloads: ${failed.joinToString(", ")}. The received " +
+                    "copies are kept in ${staging.absolutePath} and are cleared at the " +
+                    "start of the next transfer.",
+            )
+        }
+
+        // Everything is visible in Downloads, so the staging copy can go.
         staging.deleteRecursively()
 
         Log.i(TAG, "received ${received.size} files")

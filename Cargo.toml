@@ -39,7 +39,11 @@ libc = "0.2"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Must stay `unwind`. UniFFI wraps every exported call in `catch_unwind` so a
+# Rust panic becomes a catchable `FfiException` on the Kotlin side; with
+# `panic = "abort"` there is nothing to catch and the Android app dies with
+# SIGABRT mid-transfer instead of reporting an error.
+panic = "unwind"
 strip = true
 
 [profile.bench]

@@ -62,6 +62,52 @@ build are:
 - Documentation: protocol, security threat model, Android notes, design
   decisions, test matrix, manual checklist, bug log.
 
+### Changed
+
+- The receiver keeps serving: it accepts transfer after transfer on the same
+  listener, with the same pairing code, until the process is stopped, and
+  prints `Ready for the next transfer...` after each one. It used to exit after
+  a single transfer, so a second send got "connection refused" and the user had
+  to restart it and read out a new code.
+- Windows release assets are named `mwri-drop-windows-x64` and
+  `mwri-drop-windows-arm64` instead of carrying the Rust target triple; the
+  release-page download table says which one most PCs need.
+- The macOS universal binary is ad-hoc signed (`codesign --sign -`) on both
+  slices after `lipo`, instead of shipping one unsigned slice. It is still not
+  notarized, so the quarantine bit still has to be cleared — the release notes
+  now say so explicitly.
+
+### Fixed
+
+- **Android: every transfer aborted the whole process.** The exported async
+  `send`/`receive` ran with no Tokio runtime context (uniffi's `tokio` feature
+  was off and the export had no `async_runtime`), and `panic = "abort"`
+  removed the `catch_unwind` UniFFI uses to turn a panic into a Kotlin
+  exception. Both are fixed, so a failure is now an error the app can show.
+- **Windows binaries needed the VC++ redistributable.** `.cargo/config.toml`
+  now links the CRT statically for the two `windows-msvc` targets, so the
+  `.exe` starts on a clean machine instead of failing with `0xC0000135`.
+- **Double-clicking `mwri-drop.exe` looked like it did nothing.** With no
+  arguments the CLI now prints a short getting-started message (two commands,
+  one example each, where the full help is) to stdout and waits for Enter when
+  stdout is a terminal, so the console window stays readable. Exit code 0; every
+  other invocation still goes through clap unchanged.
+- **The sender only saw "early eof" when the receiver failed.** After the
+  manifest was acknowledged the receiver now sends an `ERROR` frame (2 s
+  deadline, best effort) before giving up, and the sender reports
+  `receiver error (<code>): <message>` — the actual reason, e.g. an unwritable
+  destination. Covered by TCP and QUIC regression tests.
+- **Windows paths over `MAX_PATH` were written but unreachable.** The receiver
+  now shortens directory components (keeping sibling folders distinct with a
+  short hash suffix) so the whole path, sidecars included, stays under 260
+  characters, and reports the rename. The `--out` directory being too deep is
+  refused before a byte moves.
+- `send --to not-a-host` no longer says "invalid socket address"; a missing
+  port and a name that will not resolve are now reported as what they are.
+- `receiver declined the transfer: declined by receiver` now reads
+  `the receiver declined the transfer: not accepted at the receiver's prompt;
+  use --yes to accept unattended`.
+
 ### Known gaps
 
 - Zero-copy paths (`sendfile`, `TransmitFile`) are not implemented; buffered
