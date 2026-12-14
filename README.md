@@ -97,11 +97,46 @@ cargo build --release --target x86_64-unknown-linux-musl -p mwri_drop_cli
 
 ## Usage
 
+### The window
+
+Just run it — no arguments opens the interface:
+
+```bash
+mwri-drop
+```
+
+It starts a small local server on `127.0.0.1`, opens your browser, and stays in
+the terminal window until you close it. There is **no external dependency**: the
+page is compiled into the binary, nothing is fetched from the network, and the
+listener binds loopback only. On Windows, double-clicking the `.exe` does the
+same thing.
+
+What is in it:
+
+- **Receive** — a large pairing code, a scannable QR, the address with copy
+  buttons, a live file list, and a confirmation prompt showing every incoming
+  file and the total size before a byte is written.
+- **Send** — a built-in file browser (no OS dialog, works the same everywhere),
+  automatic receiver discovery over mDNS, the pairing-code field, and a progress
+  bar with throughput and time remaining.
+- **Activity** — every step of the session in a timestamped log.
+- **Settings** — save folder, port, streams, transport, auto-accept, symlinks;
+  remembered between runs.
+
+Dark and light themes, and the whole thing is keyboard-friendly (`Esc` closes a
+dialog).
+
+The CLI below is the same engine with no window, and is what you want over SSH
+or in a script.
+
 ### Receive
 
 ```bash
 mwri-drop receive --out ~/Downloads
 ```
+
+(or `mwri-drop gui --no-open` to get the interface's URL without launching a
+browser)
 
 The receiver prints its address, a 6-digit pairing code and a QR code:
 

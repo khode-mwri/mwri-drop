@@ -417,7 +417,7 @@ impl Progress {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgressSnapshot {
     pub bytes_done: u64,
     pub bytes_total: u64,
@@ -1253,7 +1253,7 @@ pub async fn receive_loop(
 }
 
 /// One transfer, on a control connection that has already been accepted.
-async fn receive_control(
+pub async fn receive_control(
     mut control: TcpStream,
     peer: SocketAddr,
     cfg: &ReceiveConfig,

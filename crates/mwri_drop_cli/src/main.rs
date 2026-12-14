@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+
+mod gui;
 use mwri_drop_core::discovery;
 use mwri_drop_core::error::Error;
 use mwri_drop_core::handshake::PairingCode;
@@ -47,6 +49,8 @@ enum Command {
     Receive(ReceiveArgs),
     /// Send files to a receiver on the same network.
     Send(SendArgs),
+    /// Open the graphical interface in your browser.
+    Gui(GuiArgs),
 }
 
 #[derive(Args, Debug)]
@@ -104,6 +108,13 @@ struct SendArgs {
     common: CommonArgs,
 }
 
+#[derive(Args, Debug)]
+struct GuiArgs {
+    /// Do not open the browser automatically; just print the URL.
+    #[arg(long)]
+    no_open: bool,
+}
+
 fn parse_transport(s: &str) -> Result<Transport, String> {
     s.parse::<Transport>()
 }
@@ -150,11 +161,34 @@ fn getting_started() -> ExitCode {
 fn main() -> ExitCode {
     // Anything at all - including `--help` and a usage error - is clap's job
     // and must keep its own exit codes. Only the bare invocation is special.
+    // Double-clicking the binary is a request for the window, not for a wall of
+    // help text: this is a desktop app that also happens to have a CLI.
     if std::env::args_os().len() == 1 {
-        return getting_started();
+        return match gui::run(true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                // No display, no browser, or a locked-down machine: fall back to
+                // the text so the tool is never unusable.
+                eprintln!("mwri-drop: could not open the interface: {e}");
+                getting_started()
+            }
+        };
     }
 
     let cli = Cli::parse();
+
+    // The GUI blocks on its own runtime for the life of the process, so it must
+    // be entered before the CLI's runtime exists: building one runtime inside
+    // another panics with "Cannot start a runtime from within a runtime".
+    if let Command::Gui(a) = cli.command {
+        return match gui::run(!a.no_open) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mwri-drop: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -171,6 +205,8 @@ fn main() -> ExitCode {
         match cli.command {
             Command::Receive(a) => run_receive(a).await,
             Command::Send(a) => run_send(a).await,
+            // Handled above, before the runtime exists.
+            Command::Gui(_) => Ok(()),
         }
     });
 

@@ -4,6 +4,22 @@ All notable changes are recorded here. This project follows
 [Semantic Versioning](https://semver.org/); the wire protocol has its own major
 version, documented in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
+## [Unreleased]
+
+### Added
+
+- **A graphical interface.** `mwri-drop` with no arguments (or a double-click on
+  the `.exe`) now opens a window in your browser: receive with a large pairing
+  code, scannable QR and a confirmation prompt that lists the files first; send
+  with a built-in file browser, mDNS discovery, and a progress bar with
+  throughput and time remaining; an activity log; and settings that persist.
+  Dark and light themes.
+
+  The page is compiled into the binary and served on `127.0.0.1` only, so it
+  adds no dependency, no installer and no network traffic. `mwri-drop gui`
+  launches it explicitly; `mwri-drop receive` and `send` are unchanged for
+  scripts.
+
 ## [0.1.0-beta.2] — 2026-12-14
 
 Fixes for everything the first beta's test pass found. **Update if you tried
