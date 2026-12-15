@@ -275,9 +275,12 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev
       - name: Build the desktop application
         run: cargo build --release -p mwri_drop_app
-      - name: It must actually start (headless smoke test)
+      - name: The binary is complete and links against the GUI stack
         if: runner.os == 'Linux'
         run: |
-          # No X server on the runner, so the window cannot open; this only
-          # proves the binary links and its --help path works.
-          ./target/release/mwri-drop-app --version || test $? -eq 1
+          # A runner has no X server, so the window cannot open and there is no
+          # CLI flag to ask it to. What can be checked is that the artifact is a
+          # real executable and that every shared library it needs resolves.
+          test -x ./target/release/mwri-drop-app
+          file ./target/release/mwri-drop-app
+          ldd ./target/release/mwri-drop-app | grep -c "not found" && exit 1 || true

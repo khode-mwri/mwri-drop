@@ -2,6 +2,19 @@
 version = 2
 yanked = "warn"
 ignore = [
+    # RUSTSEC-2026-0206: rustybuzz is unmaintained.
+    #
+    # Not a vulnerability, and not something this project chose: rustybuzz is the
+    # shaper inside cosmic-text, which is the text engine iced uses. It is the
+    # component that actually joins Arabic and Persian letters - taking it out
+    # would mean shipping the Persian interface with unjoined glyphs, which is a
+    # worse outcome than depending on an unmaintained but correct crate.
+    #
+    # The desktop app's third-language support depends on it directly, and the
+    # font test uses it to prove the bundled font joins. Revisit when iced's text
+    # stack moves to a maintained shaper (the swash/skrifa path already exists in
+    # cosmic-text).
+    "RUSTSEC-2026-0206",
     # RUSTSEC-2026-0620: scalar multiplication bug in curve25519-dalek's
     # AVX-512 backend. Reached through spake2, which pins dalek 4.x.
     #
