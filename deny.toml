@@ -34,6 +34,10 @@ allow = [
     # webpki-roots ships Mozilla's root certificate data under CDLA-Permissive-2.0,
     # a permissive data licence. Pulled in by rustls for the QUIC transport.
     "CDLA-Permissive-2.0",
+    # Boost Software License, permissive, from error-code via clipboard-win via
+    # the desktop app's clipboard support. Not something we chose, and not a
+    # redistribution problem.
+    "BSL-1.0",
 ]
 confidence-threshold = 0.9
 

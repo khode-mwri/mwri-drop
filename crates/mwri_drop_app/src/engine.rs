@@ -92,7 +92,7 @@ fn default_downloads_dir() -> String {
         .unwrap_or_else(|_| ".".into())
 }
 
-fn settings_path() -> PathBuf {
+pub fn settings_path() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var("LOCALAPPDATA").map(PathBuf::from).ok()
     } else if cfg!(target_os = "macos") {

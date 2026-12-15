@@ -1064,11 +1064,17 @@ fn stop_then_start_on_the_same_port_works() {
 fn settings_round_trip_and_clamping() {
     let tmp = TempDir::new("settings");
 
-    // The settings file lives under LOCALAPPDATA; point it at this test's own
-    // directory so the user's real configuration is never touched. Only this
-    // test reads or writes that path, so the swap cannot race with the others.
-    let previous = std::env::var_os("LOCALAPPDATA");
+    // The settings file lives under the platform's config root. Point every
+    // root at this test's own directory so the user's real configuration is
+    // never touched, and then ask the engine where it actually put the file
+    // rather than assuming Windows. Only this test reads or writes that path,
+    // so the swap cannot race with the others.
+    let previous_local = std::env::var_os("LOCALAPPDATA");
+    let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let previous_home = std::env::var_os("HOME");
     std::env::set_var("LOCALAPPDATA", tmp.path());
+    std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+    std::env::set_var("HOME", tmp.path());
 
     let extreme = Settings {
         out_dir: "   ".into(),
@@ -1082,7 +1088,12 @@ fn settings_round_trip_and_clamping() {
     };
     engine::save_settings(&extreme);
 
-    let path = tmp.path().join("mwri-drop").join("app-settings.json");
+    let path = engine::settings_path();
+    assert!(
+        path.starts_with(tmp.path()),
+        "the settings path escaped the test directory: {}",
+        path.display()
+    );
     assert!(
         path.is_file(),
         "save_settings did not write {}",
@@ -1136,8 +1147,14 @@ fn settings_round_trip_and_clamping() {
     assert_eq!(fresh.streams, 4);
     assert_eq!(fresh.transport, "tcp");
 
-    match previous {
-        Some(v) => std::env::set_var("LOCALAPPDATA", v),
-        None => std::env::remove_var("LOCALAPPDATA"),
+    for (key, previous) in [
+        ("LOCALAPPDATA", previous_local),
+        ("XDG_CONFIG_HOME", previous_xdg),
+        ("HOME", previous_home),
+    ] {
+        match previous {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
 }
