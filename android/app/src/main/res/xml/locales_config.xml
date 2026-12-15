@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The languages this app ships, for Android 13+ per-app language settings.
+
+    Declared here so Settings → Apps → mwri-drop → Language offers both, and so
+    LocaleManager.setApplicationLocales (see i18n/AppLanguage.kt) has a
+    declared set to persist. "en" is first because it is the values/ default.
+-->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="en" />
+    <locale android:name="fa" />
+</locale-config>

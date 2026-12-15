@@ -14,12 +14,14 @@ import androidx.core.app.NotificationCompat
 import dev.mwri.mwridrop.MainActivity
 import dev.mwri.mwridrop.MwriDropApp
 import dev.mwri.mwridrop.R
+import dev.mwri.mwridrop.i18n.AppLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
  * Keeps a transfer alive while the screen is off.
@@ -41,6 +43,11 @@ import kotlinx.coroutines.launch
  *
  * State transitions are broadcast (package-scoped, see [ACTION_STATE]) because
  * the activity has no other way to learn that a transfer ended.
+ *
+ * Everything this service shows the user — the notification title, its progress
+ * line, the action label, the failure notice and the channel's own name — is
+ * resolved through [AppLanguage], because a service has no Compose tree to
+ * override and would otherwise stay in whatever language the process started in.
  */
 class TransferService : Service() {
 
@@ -50,12 +57,22 @@ class TransferService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var inForeground = false
 
+    /** True while sending, false while receiving. Picks the title and the
+     *  auto-mirrored direction icon; see the drawable comments. */
+    private var sending = false
+
+    /** Cached result of [strings], plus the language it was built for: progress
+     *  updates arrive every 400 ms and each one needs a translated sentence. */
+    private var stringsFor: String? = null
+    private var stringsContext: Context? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_SEND -> {
-                startInForeground(getString(R.string.notif_preparing))
+                sending = true
+                startInForeground(strings().getString(R.string.notif_preparing))
                 val address = intent.getStringExtra(EXTRA_ADDRESS).orEmpty()
                 val code = intent.getStringExtra(EXTRA_CODE).orEmpty()
                 val uris = intent.getStringArrayListExtra(EXTRA_URIS).orEmpty()
@@ -63,7 +80,8 @@ class TransferService : Service() {
             }
 
             ACTION_START_RECEIVE -> {
-                startInForeground(getString(R.string.notif_preparing))
+                sending = false
+                startInForeground(strings().getString(R.string.notif_preparing))
                 val port = intent.getIntExtra(EXTRA_PORT, DEFAULT_PORT)
                 val code = intent.getStringExtra(EXTRA_CODE).orEmpty()
                 launchTransfer { receive(port, code) }
@@ -173,6 +191,12 @@ class TransferService : Service() {
     // ------------------------------------------------------------- notification
 
     private fun startInForeground(text: String) {
+        // The channel's name and description were written when the process
+        // started, possibly in the other language. Re-creating the channel
+        // updates exactly those two fields (the rest of a channel is immutable),
+        // which is what lets a language switch reach Settings → Notifications.
+        MwriDropApp.ensureTransferChannel(this)
+
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -208,6 +232,23 @@ class TransferService : Service() {
     }
 
     /**
+     * Resources pinned to the language in force.
+     *
+     * A service has no Compose tree to override, so it looks the language up for
+     * itself; the result is cached per language, so switching language while a
+     * transfer runs is still picked up by the next notification.
+     */
+    private fun strings(): Context {
+        val tag = AppLanguage.tag(this)
+        val cached = stringsContext
+        if (cached != null && stringsFor == tag) return cached
+        return AppLanguage.localized(this, tag).also {
+            stringsFor = tag
+            stringsContext = it
+        }
+    }
+
+    /**
      * The record of how a transfer ended: dismissible, auto-cancel, and under an
      * id the foreground lifecycle cannot remove.
      */
@@ -219,11 +260,16 @@ class TransferService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        // The detail is an exception message from the core and stays as it is;
+        // the sentence around it is translated.
+        val strings = strings()
+        val body = strings.getString(R.string.notif_failed_body, text)
+
         val notification = NotificationCompat.Builder(this, MwriDropApp.CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle(getString(R.string.notif_failed_title))
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle(strings.getString(R.string.notif_failed_title))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(open)
@@ -249,21 +295,42 @@ class TransferService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        // Resolved per notification, so a language chosen while a transfer is
+        // running is picked up by the next progress update rather than at the
+        // next process start.
+        val strings = strings()
+
         return NotificationCompat.Builder(this, MwriDropApp.CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(getString(R.string.notif_title))
+            // Both drawables are autoMirrored: the arrow points the way the text
+            // runs, so the pair still means send/receive in Persian.
+            .setSmallIcon(if (sending) R.drawable.ic_notif_send else R.drawable.ic_notif_receive)
+            .setContentTitle(
+                strings.getString(
+                    if (sending) R.string.notif_title_send else R.string.notif_title_receive,
+                ),
+            )
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", cancel)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                strings.getString(R.string.action_stop),
+                cancel,
+            )
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
     private fun progressText(done: Long, total: Long): String =
         if (total > 0) {
-            "%s / %s".format(humanBytes(done), humanBytes(total))
+            // Localised so Persian can word it ("… از …"), which also keeps the
+            // bidi algorithm from reordering two LTR numbers around a bare slash.
+            strings().getString(
+                R.string.notif_progress,
+                humanBytes(done),
+                humanBytes(total),
+            )
         } else {
             humanBytes(done)
         }
@@ -277,7 +344,10 @@ class TransferService : Service() {
             v /= 1024.0
             i++
         }
-        return "%.1f %s".format(v, units[i])
+        // Locale.ROOT: a size is a number followed by a unit symbol, and Persian
+        // digits or a Persian decimal separator inside "MiB" reads worse than
+        // plain ASCII in every language.
+        return String.format(Locale.ROOT, "%.1f %s", v, units[i])
     }
 
     override fun onDestroy() {
@@ -352,6 +422,21 @@ class TransferService : Service() {
                 putExtra(EXTRA_CODE, code)
             }
             start(context, intent)
+        }
+
+        /**
+         * Stop the transfer in progress, the same thing the notification's
+         * action does.
+         *
+         * Called from the UI while a transfer runs, so the process is in the
+         * foreground and `startService` is allowed; if nothing is running, the
+         * service starts, sees [ACTION_CANCEL], and stops itself.
+         */
+        fun stop(context: Context) {
+            val intent = Intent(context, TransferService::class.java)
+                .setAction(ACTION_CANCEL)
+            runCatching { context.startService(intent) }
+                .onFailure { Log.w(TAG, "could not ask the transfer to stop: ${it.message}") }
         }
 
         private fun start(context: Context, intent: Intent) {

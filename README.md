@@ -97,37 +97,29 @@ cargo build --release --target x86_64-unknown-linux-musl -p mwri_drop_cli
 
 ## Usage
 
-### The window
+### The application
 
-Just run it — no arguments opens the interface:
+`mwri-drop-app` is a native window on Windows, macOS and Linux — not a web page
+served to a browser, and not a terminal. Start it and you are looking at it:
 
-```bash
-mwri-drop
+```
+mwri-drop-app
 ```
 
-It starts a small local server on `127.0.0.1`, opens your browser, and stays in
-the terminal window until you close it. There is **no external dependency**: the
-page is compiled into the binary, nothing is fetched from the network, and the
-listener binds loopback only. On Windows, double-clicking the `.exe` does the
-same thing.
+It is bilingual: **Persian (right-to-left) and English**, switchable at runtime,
+with the choice remembered. Both are complete translations, not partial ones.
 
-What is in it:
-
-- **Receive** — a large pairing code, a scannable QR, the address with copy
-  buttons, a live file list, and a confirmation prompt showing every incoming
-  file and the total size before a byte is written.
-- **Send** — a built-in file browser (no OS dialog, works the same everywhere),
-  automatic receiver discovery over mDNS, the pairing-code field, and a progress
-  bar with throughput and time remaining.
+- **Receive** — a large pairing code, a scannable QR, the address, and a
+  confirmation prompt that lists every incoming file and the total size before a
+  single byte is written to disk.
+- **Send** — native file and folder pickers, automatic receiver discovery,
+  the pairing-code field, and progress with throughput and time remaining.
 - **Activity** — every step of the session in a timestamped log.
 - **Settings** — save folder, port, streams, transport, auto-accept, symlinks;
-  remembered between runs.
+  kept between runs.
 
-Dark and light themes, and the whole thing is keyboard-friendly (`Esc` closes a
-dialog).
-
-The CLI below is the same engine with no window, and is what you want over SSH
-or in a script.
+Dark and light themes. The engine is shared with the CLI below, so the two
+cannot disagree about anything that goes over the wire.
 
 ### Receive
 

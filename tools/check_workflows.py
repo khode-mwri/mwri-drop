@@ -39,6 +39,8 @@ EXPECTED = {
         "audit",
         "deny",
         "fault-injection",
+        # The window is the product: every supported desktop must build it.
+        "app",
     },
     "nightly.yml": {
         "linux-distros",

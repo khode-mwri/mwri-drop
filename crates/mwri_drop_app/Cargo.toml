@@ -1,0 +1,32 @@
+[package]
+name = "mwri_drop_app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native desktop application for mwri-drop: receive and send over the local network."
+
+[[bin]]
+name = "mwri-drop-app"
+path = "src/main.rs"
+
+[dependencies]
+mwri_drop_core = { version = "0.1.0-beta.3", path = "../mwri_drop_core" }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "advanced", "image", "svg", "tokio"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+qrcode = { workspace = true }
+hex.workspace = true
+rand.workspace = true
+local-ip-address.workspace = true
+rfd = "0.15"
+open = "5"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# Already in the tree through iced's text stack; used to prove the bundled
+# font joins Persian letters.
+rustybuzz = "0.14"

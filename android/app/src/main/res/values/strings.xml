@@ -1,28 +1,68 @@
-<resources>
-    <string name="app_name">mwri-drop</string>
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    English — the default language, and the file Android falls back to for any
+    locale this app does not translate. Every user-visible word in the app is
+    here or in values-fa/strings.xml, and the two files are kept key-for-key
+    identical; a parser in the i18n check verifies that.
 
+    Persian appears once in this file: the language switch names each language
+    in its own script, so "فارسی" is not translated.
+-->
+<resources>
+    <!-- The product name, never translated. -->
+    <string name="app_name">mwri-drop</string>
     <string name="tab_receive">Receive</string>
     <string name="tab_send">Send</string>
-
-    <string name="receive_idle">Waiting for a sender on this network</string>
+    <!-- Endonyms. The language switch always writes the *other* language in that language, so these two are identical in both files on purpose. -->
+    <string name="language_english">English</string>
+    <string name="language_persian">فارسی</string>
+    <!-- The transfer states the activity shows under the buttons. -->
+    <string name="status_starting">Starting…</string>
+    <string name="status_complete">Transfer complete.</string>
+    <string name="status_failed">Transfer failed. Details are in the notification.</string>
+    <string name="status_stopped">Transfer stopped.</string>
     <string name="receive_code_label">Pairing code</string>
+    <string name="receive_code_hint">Give this code to the sender</string>
     <string name="receive_address_label">Address</string>
+    <string name="receive_no_wifi">Not connected to Wi-Fi</string>
+    <string name="receive_no_wifi_hint">Both devices have to be on the same Wi-Fi network to transfer.</string>
+    <string name="receive_waiting">Waiting for a sender on this network…</string>
     <string name="receive_start">Start receiving</string>
-    <string name="receive_stop">Stop</string>
-
-    <string name="send_pick">Choose files to send</string>
-    <string name="send_address_hint">Receiver address (ip:port)</string>
+    <string name="receive_running">Receiving…</string>
+    <!-- Label above the folder received files land in. -->
+    <string name="receive_saved_to">Save to</string>
+    <!-- A path, not prose: same text in both languages. -->
+    <string name="receive_destination">Downloads/mwri-drop</string>
+    <string name="receive_rename_note">Names that are invalid on this device are renamed, never dropped.</string>
+    <string name="receive_qr_hint">Scan this from the desktop app, or type the code above.</string>
+    <string name="receive_qr_unavailable">QR code unavailable</string>
+    <string name="send_address_hint">Receiver address</string>
+    <!-- Placeholder showing the shape of the input, not prose. -->
+    <string name="send_address_example">192.168.1.42:47820</string>
     <string name="send_code_hint">Pairing code</string>
-    <string name="send_start">Send</string>
+    <string name="send_code_invalid">The code must be exactly six digits</string>
+    <string name="send_pick">Choose files</string>
     <string name="send_discover">Find receiver</string>
-
+    <string name="send_searching">Searching…</string>
+    <string name="send_no_receiver">No receiver found; enter the address by hand</string>
+    <string name="send_start">Send</string>
+    <!-- Shown in Settings → Apps → Notifications, so it needs a translation too. -->
     <string name="notif_channel_name">Transfers</string>
     <string name="notif_channel_desc">Progress of an active file transfer</string>
-    <string name="notif_title">Transferring</string>
+    <string name="notif_title_send">Sending</string>
+    <string name="notif_title_receive">Receiving</string>
     <string name="notif_preparing">Preparing…</string>
-    <!-- A separate, dismissible notification posted after the transfer stopped,
-         because the progress notification is removed with the foreground state. -->
+    <!-- Two sizes. Persian reads "<done> از <total>", which also keeps the bidi algorithm from reordering two LTR runs around a plain slash. -->
+    <string name="notif_progress">%1$s / %2$s</string>
+    <!-- The in-app stop button and the notification action are the same word. -->
+    <string name="action_stop">Stop</string>
     <string name="notif_failed_title">Transfer failed</string>
+    <!-- The detail is an exception message from the core, which is English only; the sentence around it is not. -->
+    <string name="notif_failed_body">Details: %1$s</string>
 
-    <string name="rename_notice">Some names were changed to be valid on this device; see the log.</string>
+    <!-- "1 file" and "3 files" are the same sentence in Persian: no plural suffix after a numeral. -->
+    <plurals name="send_picked_count">
+        <item quantity="one">%1$d file chosen</item>
+        <item quantity="other">%1$d files chosen</item>
+    </plurals>
 </resources>

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Persian. Same keys as values/strings.xml, in the same order, so a missing
+    line shows up in a side-by-side diff.
+
+    Written with real Persian punctuation and real نیم‌فاصله (U+200C):
+    جفت‌شدن، نام‌هایی، می‌یابند، نمی‌شوند، وای‌فای،
+    جست‌وجو، آماده‌سازی، فایل‌ها، گیرنده‌ای. The ezafe is
+    U+0654 (شبکهٔ, برنامهٔ), not an ASCII apostrophe.
+-->
+<resources>
+    <!-- The product name, never translated. -->
+    <string name="app_name">mwri-drop</string>
+    <string name="tab_receive">دریافت</string>
+    <string name="tab_send">ارسال</string>
+    <!-- Endonyms. The language switch always writes the *other* language in that language, so these two are identical in both files on purpose. -->
+    <string name="language_english">English</string>
+    <string name="language_persian">فارسی</string>
+    <!-- The transfer states the activity shows under the buttons. -->
+    <string name="status_starting">در حال شروع…</string>
+    <string name="status_complete">انتقال کامل شد.</string>
+    <string name="status_failed">انتقال ناموفق بود؛ جزئیات در اعلان است.</string>
+    <string name="status_stopped">انتقال متوقف شد.</string>
+    <string name="receive_code_label">کد جفت‌شدن</string>
+    <string name="receive_code_hint">این کد را به فرستنده بگویید</string>
+    <string name="receive_address_label">نشانی</string>
+    <string name="receive_no_wifi">به وای‌فای وصل نیستید</string>
+    <string name="receive_no_wifi_hint">برای انتقال، هر دو دستگاه باید روی یک شبکهٔ وای‌فای باشند.</string>
+    <string name="receive_waiting">در انتظار فرستنده روی این شبکه…</string>
+    <string name="receive_start">شروع دریافت</string>
+    <string name="receive_running">در حال دریافت…</string>
+    <!-- Label above the folder received files land in. -->
+    <string name="receive_saved_to">ذخیره در</string>
+    <!-- A path, not prose: same text in both languages. -->
+    <string name="receive_destination">Downloads/mwri-drop</string>
+    <string name="receive_rename_note">نام‌هایی که روی این دستگاه معتبر نیستند تغییر نام می‌یابند، هرگز حذف نمی‌شوند.</string>
+    <string name="receive_qr_hint">این کد را از برنامهٔ رومیزی اسکن کنید، یا کد بالا را وارد کنید.</string>
+    <string name="receive_qr_unavailable">کد QR در دسترس نیست</string>
+    <string name="send_address_hint">نشانی گیرنده</string>
+    <!-- Placeholder showing the shape of the input, not prose. -->
+    <string name="send_address_example">192.168.1.42:47820</string>
+    <string name="send_code_hint">کد جفت‌شدن</string>
+    <string name="send_code_invalid">کد باید دقیقاً شش رقم باشد</string>
+    <string name="send_pick">انتخاب فایل</string>
+    <string name="send_discover">جست‌وجوی گیرنده</string>
+    <string name="send_searching">در حال جست‌وجو…</string>
+    <string name="send_no_receiver">گیرنده‌ای پیدا نشد؛ نشانی را دستی وارد کنید</string>
+    <string name="send_start">ارسال</string>
+    <!-- Shown in Settings → Apps → Notifications, so it needs a translation too. -->
+    <string name="notif_channel_name">انتقال فایل‌ها</string>
+    <string name="notif_channel_desc">پیشرفت انتقال فایلی که در جریان است</string>
+    <string name="notif_title_send">در حال ارسال</string>
+    <string name="notif_title_receive">در حال دریافت</string>
+    <string name="notif_preparing">در حال آماده‌سازی…</string>
+    <!-- Two sizes. Persian reads "<done> از <total>", which also keeps the bidi algorithm from reordering two LTR runs around a plain slash. -->
+    <string name="notif_progress">%1$s از %2$s</string>
+    <!-- The in-app stop button and the notification action are the same word. -->
+    <string name="action_stop">توقف</string>
+    <string name="notif_failed_title">انتقال ناموفق بود</string>
+    <!-- The detail is an exception message from the core, which is English only; the sentence around it is not. -->
+    <string name="notif_failed_body">جزئیات: %1$s</string>
+
+    <!-- "1 file" and "3 files" are the same sentence in Persian: no plural suffix after a numeral. -->
+    <plurals name="send_picked_count">
+        <item quantity="one">%1$d فایل انتخاب شد</item>
+        <item quantity="other">%1$d فایل انتخاب شد</item>
+    </plurals>
+</resources>

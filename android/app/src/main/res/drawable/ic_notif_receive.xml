@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Receiving: the mirror image of ic_notif_send — an arrow pointing against the
+    reading direction, i.e. "towards this device".
+
+    autoMirrored="true" for the same reason: the pair reads correctly in a
+    right-to-left locale without a second drawable or any runtime logic.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:autoMirrored="true">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M21,11 L9,11 L9,7 L3,12 L9,17 L9,13 L21,13 Z" />
+</vector>
