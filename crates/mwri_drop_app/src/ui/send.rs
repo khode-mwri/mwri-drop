@@ -221,15 +221,21 @@ fn target_card<'a>(ctx: Ctx<'a>, addr: &str, code: &str, no_files: bool) -> Elem
     };
 
     let sending = ctx.snap.mode == Mode::Sending;
+    let receiving = ctx.snap.mode == Mode::Receiving;
     let action = if sending {
         ui::danger(ctx, ctx.t(K::CancelSend), Message::CancelSend)
     } else {
         ui::primary_if(
             ctx,
             ctx.t(K::SendAction),
-            code.len() == 6 && !no_files,
+            code.len() == 6 && !no_files && !receiving,
             Message::StartSend,
         )
+    };
+    let blocked: Option<Element<'a, Message>> = if receiving {
+        Some(ui::faint(ctx, ctx.t(K::SendBlockedByReceive)))
+    } else {
+        None
     };
 
     ui::card(
@@ -253,7 +259,10 @@ fn target_card<'a>(ctx: Ctx<'a>, addr: &str, code: &str, no_files: bool) -> Elem
             ui::spacer(12.0),
             devices_block,
             ui::spacer(16.0),
-            row(ctx.order(vec![action])).into(),
+            row(ctx.order(vec![action, blocked.unwrap_or(ui::spacer(0.0))]))
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .into(),
         ])
         .width(Length::Fill)
         .align_x(ctx.align()),

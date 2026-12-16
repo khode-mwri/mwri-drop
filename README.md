@@ -66,6 +66,10 @@ physical device — is recorded in [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
 | Linux aarch64 | `mwri-drop-aarch64-unknown-linux-musl.tar.gz` |
 | Android 8.0+ | the `.apk` |
 
+The most recent published beta (beta.3) predates the native application: its
+archives contain the CLI only. Build the app from source as shown below until the
+next release includes it.
+
 Each archive holds a single `mwri-drop` binary. Linux builds are static musl,
 so they run on any distribution without matching a glibc version. Windows
 builds link the C runtime statically too, so they start on a machine with no
@@ -84,9 +88,13 @@ Requires Rust 1.75 or newer.
 ```bash
 git clone https://github.com/khode-mwri/mwri-drop
 cd mwri-drop
-cargo build --release -p mwri_drop_cli
-# binary: target/release/mwri-drop
+cargo build --release -p mwri_drop_app -p mwri_drop_cli
+# binaries: target/release/mwri-drop-app  and  target/release/mwri-drop
 ```
+
+The desktop application needs the usual GUI development packages on Linux
+(X11/Wayland headers, `libxkbcommon-dev`, Mesa headers); the CLI needs nothing.
+`cargo build --release -p mwri_drop_app` alone builds just the window.
 
 Linux static build (musl):
 
@@ -126,9 +134,6 @@ cannot disagree about anything that goes over the wire.
 ```bash
 mwri-drop receive --out ~/Downloads
 ```
-
-(or `mwri-drop gui --no-open` to get the interface's URL without launching a
-browser)
 
 The receiver prints its address, a 6-digit pairing code and a QR code:
 
@@ -252,9 +257,11 @@ numbers. Full detail in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ```
 crates/mwri_drop_core   protocol library — framing, chunking, hashing, resume, paths
+crates/mwri_drop_app    native desktop application (Iced), Persian + English
 crates/mwri_drop_cli    desktop CLI (Windows, macOS, Linux)
 crates/mwri_drop_ffi    UniFFI bindings for Android
 android/                Kotlin + Jetpack Compose app
+vendor/iced_graphics/   patched iced_graphics: RTL text alignment fix (see its README)
 fuzz/                   cargo-fuzz targets
 bench/                  benchmark scripts
 tests/interop/          cross-implementation tests
@@ -268,6 +275,15 @@ cargo test --workspace          # unit + property + loopback integration
 cargo clippy -- -D warnings
 cargo fmt --check
 cargo audit                     # dependency advisories
+```
+
+The desktop application has a headless preview renderer, which draws the real
+window with the CPU backend and writes PNGs — useful for reviewing layout and
+right-to-left text without a display:
+
+```bash
+MWRI_PREVIEW_DIR=preview cargo test -p mwri_drop_app --bin mwri-drop-app \
+    render_preview -- --ignored --nocapture
 ```
 
 Fuzzing and fault injection run in CI; see

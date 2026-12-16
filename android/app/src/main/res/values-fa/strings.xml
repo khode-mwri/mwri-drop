@@ -34,7 +34,7 @@
     <!-- A path, not prose: same text in both languages. -->
     <string name="receive_destination">Downloads/mwri-drop</string>
     <string name="receive_rename_note">نام‌هایی که روی این دستگاه معتبر نیستند تغییر نام می‌یابند، هرگز حذف نمی‌شوند.</string>
-    <string name="receive_qr_hint">این کد را از برنامهٔ رومیزی اسکن کنید، یا کد بالا را وارد کنید.</string>
+    <string name="receive_qr_hint">یا کد بالا را در دستگاه فرستنده وارد کنید.</string>
     <string name="receive_qr_unavailable">کد QR در دسترس نیست</string>
     <string name="send_address_hint">نشانی گیرنده</string>
     <!-- Placeholder showing the shape of the input, not prose. -->

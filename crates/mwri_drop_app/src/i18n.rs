@@ -141,6 +141,8 @@ pub enum K {
     CancelSend,
     CodeInvalid,
     NothingToSend,
+    SendBlockedByReceive,
+    ReceiveBlockedBySend,
 
     // activity
     ActivityTitle,
@@ -349,6 +351,14 @@ pub fn t(lang: Lang, key: K) -> &'static str {
         (Lang::En, CodeInvalid) => "The code must be exactly six digits",
         (Lang::Fa, NothingToSend) => "اول چیزی برای ارسال انتخاب کنید",
         (Lang::En, NothingToSend) => "Choose something to send first",
+        (Lang::Fa, SendBlockedByReceive) =>
+            "ابتدا دریافت را متوقف کنید؛ در هر لحظه فقط یکی از دو کار انجام می‌شود",
+        (Lang::En, SendBlockedByReceive) =>
+            "Stop receiving first; only one of the two runs at a time",
+        (Lang::Fa, ReceiveBlockedBySend) =>
+            "ارسال در جریان است — صبر کنید تا تمام شود یا لغو کنید",
+        (Lang::En, ReceiveBlockedBySend) =>
+            "A send is in progress — wait for it to finish or cancel it",
 
         // -------------------------------------------------------- activity
         (Lang::Fa, ActivityTitle) => "فعالیت",

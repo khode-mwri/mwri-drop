@@ -852,9 +852,9 @@ fn cancelling_a_send_returns_to_idle_and_leaves_no_complete_file() {
     let out = tmp.join("out");
     std::fs::create_dir_all(&out).unwrap();
 
-    // A sparse 64 MiB file: the bytes are zeros, so this costs no disk space to
+    // A sparse 256 MiB file: the bytes are zeros, so this costs no disk space to
     // create, and no time to write.
-    let size: u64 = 64 * 1024 * 1024;
+    let size: u64 = 256 * 1024 * 1024;
     {
         let f = std::fs::File::create(&src).expect("cannot create the large test file");
         f.set_len(size).expect("cannot size the large test file");
@@ -876,40 +876,37 @@ fn cancelling_a_send_returns_to_idle_and_leaves_no_complete_file() {
     );
 
     let started = Instant::now();
-    // The engine publishes progress every 300 ms, so this only works on a
-    // machine where 64 MiB takes longer than that to arrive (it does here: the
-    // whole transfer needs seconds). Wait for the first *partial* publication,
-    // and say plainly what happened if the send won the race instead.
-    let observe_deadline = Instant::now() + WAIT;
-    let observed = loop {
-        let snap = engine.snapshot();
-        if let Some(p) = snap.progress {
-            if snap.mode == Mode::Sending && p.bytes_done > 0 && p.bytes_done < p.bytes_total {
-                break p;
-            }
+    // Wait for the receiver to pre-create the partial file: that is the moment
+    // the data phase has begun, and it does not depend on how fast the machine
+    // is or how often the engine publishes progress. Waiting for a *partial*
+    // progress sample made this test flaky: on a fast run the whole transfer
+    // finished before the first 300 ms publication, so there was nothing left
+    // to cancel.
+    let partial = out.join("big.bin.mwridrop-partial");
+    let observe_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if partial.exists() {
+            break;
         }
+        let snap = engine.snapshot();
         if snap.mode == Mode::Idle
             && !snap.rows.is_empty()
             && snap.rows.iter().all(|r| r.state == RowState::Done)
         {
             panic!(
-                "the 64 MiB send completed before any partial progress was visible, so there \
-                 was nothing left to cancel; raise the file size in this test\nstate: {}",
+                "the send completed before the data phase was observable, so there \
+                 was nothing left to cancel\nstate: {}",
                 describe(&snap)
             );
         }
         if Instant::now() >= observe_deadline {
             panic!(
-                "timed out after {WAIT:?} waiting for the send to make progress\nstate: {}",
+                "timed out after 30s waiting for the data phase\nstate: {}",
                 describe(&snap)
             );
         }
         std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(observed.bytes_total, size);
-    assert!(observed.bytes_done > 0);
-    assert!(observed.bytes_done < size);
-
+    }
     engine.cancel_send();
     assert_eq!(
         engine.snapshot().mode,
@@ -954,20 +951,11 @@ fn cancelling_a_send_returns_to_idle_and_leaves_no_complete_file() {
     assert_eq!(snap.mode, Mode::Idle);
 }
 
-/// KNOWN DEFECT, reported rather than worked around (needs a change in
-/// `mwri_drop_core`):
-///
-/// `stop_receive()` during an *active* transfer does not stop it. The engine
-/// clears its run flag and says "receiver stopped", but the receiver thread is
-/// inside `mwri_drop_core::transfer::receive_control`, which owns its own data
-/// and writer tasks and never looks at any cancellation flag: the bytes keep
-/// landing and the engine logs a successful receive long after the UI went idle
-/// and threw the pairing code away.
-///
-/// The engine races the transfer against a stop signal and drops the future,
-/// which closes the control connection. Whatever the core's writer task does
-/// afterwards cannot complete a *verified* transfer: the sender is already gone
-/// and the staging file never gets its final name.
+/// `stop_receive()` during an *active* transfer must stop it. The engine races
+/// the transfer against a stop signal and drops the future, which closes the
+/// control connection. Whatever the core's writer task does afterwards cannot
+/// complete a *verified* transfer: the sender is already gone and the staging
+/// file never gets its final name.
 #[test]
 fn stop_receive_mid_transfer_stops_the_writes() {
     let tmp = TempDir::new("stopmid");
@@ -1157,4 +1145,123 @@ fn settings_round_trip_and_clamping() {
             None => std::env::remove_var(key),
         }
     }
+}
+
+/// Starting a send while the receiver is listening would overwrite the mode
+/// the whole window is driven by: the receive screen would go back to its idle
+/// card and hide the code and the Stop button of a receiver that is still
+/// listening. The engine refuses instead of corrupting its own state.
+#[test]
+fn sending_while_receiving_is_refused_and_the_receiver_survives() {
+    let tmp = TempDir::new("mutexsend");
+    let src = tmp.join("payload.txt");
+    let out = tmp.join("out");
+    write_file(&src, b"must not be sent");
+    let mut settings = base_settings(&out);
+    settings.auto_accept = true;
+    let engine = Engine::new();
+    let receiver = start_receiver(&engine, &settings);
+    let code_before = receiver.code.clone();
+    let addr_before = engine.snapshot().address.clone();
+
+    engine.send(
+        vec![src.to_string_lossy().to_string()],
+        Some("127.0.0.1:9".into()),
+        "123456".into(),
+        &settings,
+    );
+
+    let snap = engine.snapshot();
+    assert_eq!(
+        snap.mode,
+        Mode::Receiving,
+        "a refused send changed the mode\nstate: {}",
+        describe(&snap)
+    );
+    let err = snap.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("receiver"),
+        "the refusal does not say why: {err:?}"
+    );
+    assert_eq!(
+        snap.code.as_deref(),
+        Some(code_before.as_str()),
+        "the receiver lost its pairing code"
+    );
+    assert_eq!(snap.address, addr_before, "the receiver lost its address");
+    assert!(
+        snap.log
+            .iter()
+            .any(|l| l.text.contains("cannot send while receiving")),
+        "the refusal was not logged"
+    );
+
+    stop_receiver(&engine);
+}
+
+/// The mirror: starting a receiver while a send is in flight.
+#[test]
+fn receiving_while_sending_is_refused() {
+    let tmp = TempDir::new("mutexrecv");
+    let out = tmp.join("out");
+    std::fs::create_dir_all(&out).expect("out");
+    let src = tmp.join("big.bin");
+    {
+        let f = std::fs::File::create(&src).expect("big file");
+        f.set_len(64 * 1024 * 1024).expect("size big file");
+    }
+    let code = "271828";
+    let (port, receiver) = core_receiver(out.clone(), code, 2, Duration::from_secs(30));
+    let mut settings = base_settings(&out);
+    settings.auto_accept = true;
+    let engine = Engine::new();
+    engine.send(
+        vec![src.to_string_lossy().to_string()],
+        Some(format!("127.0.0.1:{port}")),
+        code.to_string(),
+        &settings,
+    );
+    let snap = engine.snapshot();
+    assert_eq!(
+        snap.mode,
+        Mode::Sending,
+        "send did not start: {:?}",
+        snap.error
+    );
+
+    let mut recv_settings = settings.clone();
+    recv_settings.port = free_port();
+    engine.start_receive(&recv_settings);
+
+    let snap = engine.snapshot();
+    assert!(
+        snap.code.is_none(),
+        "a receiver started during a send and handed out a pairing code"
+    );
+    assert!(
+        snap.address.is_none(),
+        "a receiver started during a send and advertised an address"
+    );
+    let err = snap.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("send is in progress"),
+        "the refusal does not say why: {err:?}"
+    );
+
+    // Let the send complete rather than cancelling it: the core receiver has
+    // no way to be stopped from outside, so if the send never connects it would
+    // wait for a connection forever and the join below would hang. Completing
+    // also proves the refused receive did not disturb the transfer.
+    wait_until(&engine, "the send to finish", |s| {
+        s.mode == Mode::Idle
+            && !s.rows.is_empty()
+            && s.rows.iter().all(|r| r.state == RowState::Done)
+    });
+    assert_eq!(
+        engine.snapshot().error,
+        None,
+        "the send was disturbed by the refused receive"
+    );
+    let report = join_receiver(receiver).expect("the core receiver failed");
+    assert_eq!(report.bytes_received, 64 * 1024 * 1024);
 }

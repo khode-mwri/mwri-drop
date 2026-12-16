@@ -112,12 +112,18 @@ fn idle_card<'a>(ctx: Ctx<'a>, out_dir: &'a str) -> Element<'a, Message> {
     .width(Length::Fill)
     .align_x(ctx.align());
 
+    let sending = ctx.snap.mode == Mode::Sending;
     let actions = row(ctx.order(vec![
         ui::ghost(ctx, ctx.t(K::Choose), Message::ChooseOutDir),
-        ui::primary(ctx, ctx.t(K::ReceiveStart), Message::StartReceive),
+        ui::primary_if(ctx, ctx.t(K::ReceiveStart), !sending, Message::StartReceive),
     ]))
     .spacing(10)
     .align_y(Alignment::Center);
+    let blocked: Option<Element<'a, Message>> = if sending {
+        Some(ui::faint(ctx, ctx.t(K::ReceiveBlockedBySend)))
+    } else {
+        None
+    };
 
     ui::card(
         ctx,
@@ -132,6 +138,8 @@ fn idle_card<'a>(ctx: Ctx<'a>, out_dir: &'a str) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .align_x(ctx.align())
                 .into(),
+            ui::spacer(if blocked.is_some() { 10.0 } else { 0.0 }),
+            blocked.unwrap_or_else(|| ui::spacer(0.0)),
         ])
         .width(Length::Fill)
         .align_x(ctx.align()),
@@ -346,5 +354,9 @@ pub fn confirm_modal<'a>(ctx: Ctx<'a>) -> Element<'a, Message> {
             ..container::Style::default()
         });
 
-    scrim.into()
+    // `opaque` is iced's marker for "this layer swallows pointer events". A
+    // plain container does not: clicks outside the dialog fell through the
+    // scrim to the buttons underneath it, so a stray click on the dimmed area
+    // could press "Stop" or switch tabs while a modal asked a question.
+    iced::widget::opaque(scrim)
 }

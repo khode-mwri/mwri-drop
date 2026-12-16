@@ -34,7 +34,7 @@
     <!-- A path, not prose: same text in both languages. -->
     <string name="receive_destination">Downloads/mwri-drop</string>
     <string name="receive_rename_note">Names that are invalid on this device are renamed, never dropped.</string>
-    <string name="receive_qr_hint">Scan this from the desktop app, or type the code above.</string>
+    <string name="receive_qr_hint">Or type the code above on the sender.</string>
     <string name="receive_qr_unavailable">QR code unavailable</string>
     <string name="send_address_hint">Receiver address</string>
     <!-- Placeholder showing the shape of the input, not prose. -->

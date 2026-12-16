@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 mwri_drop_core = { version = "0.1.0-beta.3", path = "../mwri_drop_core" }
+time = { version = "0.3", features = ["local-offset"] }
 iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "advanced", "image", "svg", "tokio"] }
 tokio.workspace = true
 serde.workspace = true
@@ -21,7 +22,6 @@ hex.workspace = true
 rand.workspace = true
 local-ip-address.workspace = true
 rfd = "0.15"
-open = "5"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -30,3 +30,10 @@ libc.workspace = true
 # Already in the tree through iced's text stack; used to prove the bundled
 # font joins Persian letters.
 rustybuzz = "0.14"
+# Headless renderer for layout tests (no GPU needed). Already in the tree via iced.
+iced_tiny_skia = "0.13"
+# CPU rasteriser for the headless preview renderer test.
+tiny-skia = "0.11"
+# The vendored, RTL-patched graphics crate — used directly to load the bundled
+# fonts into the headless renderer and to test the patch itself.
+iced_graphics = { path = "../../vendor/iced_graphics" }

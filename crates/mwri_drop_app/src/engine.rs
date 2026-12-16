@@ -266,7 +266,13 @@ pub struct Engine {
     /// Fires when the user presses Stop. The receiver races it against the
     /// transfer, so stopping mid-flight actually stops instead of quietly
     /// finishing into an "idle" window.
-    stop_signal: Arc<tokio::sync::Notify>,
+    ///
+    /// One `Notify` per receiving session, replaced on every start. A `Notify`
+    /// keeps a permit when it is notified with nobody waiting, so a single
+    /// long-lived one let a Stop pressed between transfers cancel the *next*
+    /// session's first transfer: the receiver was in `accept`, not in a
+    /// transfer, so nothing consumed the permit until a transfer began.
+    stop_signal: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     /// Fires when the receiver thread has returned and dropped its listener.
     /// `stop_receive` waits on it, because a listener that is still held for a
     /// moment after "stop" makes the next "start" fail on the same port.
@@ -308,7 +314,7 @@ impl Engine {
         Self {
             inner,
             receiving: Arc::new(AtomicBool::new(false)),
-            stop_signal: Arc::new(tokio::sync::Notify::new()),
+            stop_signal: Arc::new(Mutex::new(None)),
             receiver_stopped: Arc::new(Mutex::new(None)),
             send_job: Arc::new(Mutex::new(None)),
             send_seq: Arc::new(AtomicU64::new(0)),
@@ -354,6 +360,15 @@ impl Engine {
     /// Start listening. Returns immediately; the result shows up in snapshots.
     pub fn start_receive(&self, settings: &Settings) {
         if self.receiving.load(Ordering::SeqCst) {
+            return;
+        }
+        // The mirror of the check in `send`: a receiver started during a send
+        // would overwrite the mode and, when the send finished, go idle with a
+        // live listener behind it.
+        if self.inner.lock().unwrap_or_else(|e| e.into_inner()).mode == Mode::Sending {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.error = Some("a send is in progress; wait or cancel it first".into());
+            g.log(Level::Error, "cannot receive while sending");
             return;
         }
 
@@ -425,7 +440,11 @@ impl Engine {
 
         self.receiving.store(true, Ordering::SeqCst);
         let running = Arc::clone(&self.receiving);
-        let stop_signal = Arc::clone(&self.stop_signal);
+        // A fresh notifier for this session: no permit from an earlier Stop can
+        // leak in. See the field comment.
+        let stop_signal = Arc::new(tokio::sync::Notify::new());
+        *self.stop_signal.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::clone(&stop_signal));
         let inner = Arc::clone(&self.inner);
         let progress = Progress::new(0, 0);
 
@@ -575,6 +594,7 @@ impl Engine {
                                 let bytes = report.bytes_received;
                                 let count = report.files.len();
                                 let mut g = inner_in.lock().unwrap_or_else(|e| e.into_inner());
+                                g.error = None;
                                 // The report names the files it stored but does
                                 // not repeat their sizes; the manifest rows
                                 // still hold them. Done rows claiming "0 B"
@@ -603,6 +623,15 @@ impl Engine {
                                     Level::Ok,
                                     format!("received {count} file(s), {}", human(bytes)),
                                 );
+                            }
+                            // Cancelled means the user pressed Stop, or the
+                            // user declined the prompt; the core uses the same
+                            // variant for both. Neither is a failure, so the
+                            // window must not put a red error banner up for an
+                            // action the user chose on purpose.
+                            Err(Error::Cancelled) => {
+                                let mut g = inner_in.lock().unwrap_or_else(|e| e.into_inner());
+                                g.log(Level::Info, "transfer cancelled");
                             }
                             Err(e) => {
                                 let mut g = inner_in.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,8 +679,16 @@ impl Engine {
     pub fn stop_receive(&self) {
         self.receiving.store(false, Ordering::SeqCst);
         // Interrupt a transfer that is already running; without this the bytes
-        // keep landing while the window says it is idle.
-        self.stop_signal.notify_one();
+        // keep landing while the window says it is idle. Take the session's
+        // notifier so a second Stop has nothing to signal.
+        let signal = self
+            .stop_signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(signal) = signal {
+            signal.notify_one();
+        }
         // Release anyone blocked on the confirmation prompt first: it holds the
         // receiver thread, and the thread holds the listening socket.
         {
@@ -693,8 +730,14 @@ impl Engine {
 
     // ------------------------------------------------------------------ send
 
-    /// Begin sending. `paths` are absolute; they are collected here so a
-    /// broken path is reported to the user immediately rather than mid-flight.
+    /// Begin sending. `paths` are absolute.
+    ///
+    /// Returns immediately. Resolving the receiver (up to four seconds of mDNS
+    /// discovery, or a DNS lookup) and collecting the source tree (a large
+    /// directory takes seconds) both run on the sender thread. They used to run
+    /// on the caller's thread, which froze the whole window for the duration:
+    /// the "leave the address blank to find automatically" path was a
+    /// guaranteed four-second hang on every send.
     pub fn send(&self, paths: Vec<String>, to: Option<String>, code: String, settings: &Settings) {
         let code = match PairingCode::parse(&code) {
             Ok(c) => c,
@@ -710,101 +753,36 @@ impl Engine {
             return;
         }
 
-        let addr = match to.as_deref() {
-            Some(s) if !s.trim().is_empty() => match parse_addr(s) {
-                Ok(a) => a,
-                Err(e) => {
-                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    g.error = Some(e.to_string());
-                    g.log(Level::Error, e.to_string());
-                    return;
-                }
-            },
-            _ => {
-                let found =
-                    discovery::discover(std::time::Duration::from_secs(4)).unwrap_or_default();
-                match found.first() {
-                    Some(p) => p.addr,
-                    None => {
-                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        g.error = Some("no receiver found; enter an address".into());
-                        g.log(Level::Warn, "no receiver found");
-                        return;
-                    }
-                }
-            }
-        };
-
-        let follow = settings.follow_symlinks;
-        let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let mut warns = Vec::new();
-        let files = match transfer::collect_sources(&roots, follow, &mut |w| warns.push(w)) {
-            Ok(f) => f,
-            Err(e) => {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.error = Some(e.to_string());
-                g.log(Level::Error, e.to_string());
-                return;
-            }
-        };
-        if files.is_empty() {
+        // One mode at a time. The window has a single mode, so starting a send
+        // while a receiver is live used to overwrite "Receiving" with
+        // "Sending": the receive screen then showed its idle card and hid the
+        // code and Stop button from a receiver that was still listening — and
+        // when the send finished the mode went idle while the receiver stayed
+        // bound until the process ended.
+        if self.receiving.load(Ordering::SeqCst) {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.error = Some("nothing to send in the chosen paths".into());
-            g.log(Level::Warn, "nothing to send in the chosen paths");
+            g.error = Some("the receiver is running; stop it before sending".into());
+            g.log(Level::Error, "cannot send while receiving");
             return;
         }
 
-        let total: u64 = files.iter().map(|f| f.size).sum();
-        let count = files.len();
-        let rows: Vec<FileRow> = files
-            .iter()
-            .map(|f| FileRow {
-                rel_path: f.rel_path.clone(),
-                size: f.size,
-                state: RowState::Pending,
-            })
-            .collect();
         let transport = if settings.transport == "quic" {
             Transport::Quic
         } else {
             Transport::Tcp
         };
         let streams = settings.streams;
-        // The report the core returns only carries paths, so keep the manifest
-        // rows (which know each file's size) to mark done afterwards.
-        let done_rows = rows.clone();
+        let follow = settings.follow_symlinks;
 
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.mode = Mode::Sending;
             g.error = None;
-            g.rows = rows;
-            g.progress = Some(ProgressSnapshot {
-                bytes_done: 0,
-                bytes_total: total,
-                files_done: 0,
-                files_total: count as u64,
-            });
-            g.started = Some(std::time::Instant::now());
-            for w in &warns {
-                g.log(Level::Warn, w.clone());
-            }
-            g.log(
-                Level::Info,
-                format!("sending {count} file(s), {} to {addr}", human(total)),
-            );
+            g.rows.clear();
+            g.progress = None;
+            g.started = None;
+            g.log(Level::Info, "preparing the transfer");
         }
-
-        let cfg = SendConfig {
-            code,
-            streams,
-            deadline: std::time::Duration::from_secs(60),
-            device_name: device_name(),
-            interrupt_after_bytes: None,
-            corrupt_chunk_once: None,
-        };
-        let progress = Progress::new(total, count as u64);
-        let inner = Arc::clone(&self.inner);
 
         let id = self.send_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
@@ -814,23 +792,107 @@ impl Engine {
             *slot = Some(SendJob { id, cancel });
         }
 
-        // A dedicated thread with its own runtime, exactly like the receiver.
-        //
-        // The obvious `tokio::spawn` here panicked with "there is no reactor
-        // running" the moment the engine was driven from anywhere that is not
-        // already inside a Tokio runtime — which is every test, and any other
-        // front end sharing this engine. Owning the runtime is the whole point
-        // of the engine module, so do not depend on the caller's context.
+        let inner = Arc::clone(&self.inner);
         let spawned = std::thread::Builder::new()
             .name("mwri-drop-sender".into())
             .spawn(move || {
+                // Preparation is the part that can take seconds. It runs here,
+                // never on the thread that draws the window.
+                let prepared: std::result::Result<
+                    (SocketAddr, Vec<transfer::SourceFile>, Vec<String>),
+                    String,
+                > = (|| {
+                    let addr = match to.as_deref() {
+                        Some(s) if !s.trim().is_empty() => {
+                            parse_addr(s).map_err(|e| e.to_string())?
+                        }
+                        _ => {
+                            let found = discovery::discover(std::time::Duration::from_secs(4))
+                                .unwrap_or_default();
+                            match found.first() {
+                                Some(p) => p.addr,
+                                None => return Err("no receiver found; enter an address".into()),
+                            }
+                        }
+                    };
+                    let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                    let mut warns = Vec::new();
+                    let files = transfer::collect_sources(&roots, follow, &mut |w| warns.push(w))
+                        .map_err(|e| e.to_string())?;
+                    if files.is_empty() {
+                        return Err("nothing to send in the chosen paths".into());
+                    }
+                    Ok((addr, files, warns))
+                })();
+
+                // The newest send owns the visible state. If the user cancelled
+                // while this job was still preparing, `cancel_send` has taken
+                // the slot and already said its piece. Check, do not take: the
+                // slot holds the cancel channel that cancels a running transfer.
+                let owned = |job: &Arc<Mutex<Option<SendJob>>>| -> bool {
+                    job.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|j| j.id)
+                        == Some(id)
+                };
+                if !owned(&job) {
+                    return;
+                }
+
+                let (addr, files, warns) = match prepared {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.mode = Mode::Idle;
+                        g.progress = None;
+                        g.error = Some(msg.clone());
+                        g.log(Level::Error, msg);
+                        return;
+                    }
+                };
+
+                let total: u64 = files.iter().map(|f| f.size).sum();
+                let count = files.len();
+                let done_rows: Vec<FileRow> = files
+                    .iter()
+                    .map(|f| FileRow {
+                        rel_path: f.rel_path.clone(),
+                        size: f.size,
+                        state: RowState::Pending,
+                    })
+                    .collect();
+                {
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.rows = done_rows.clone();
+                    g.progress = Some(ProgressSnapshot {
+                        bytes_done: 0,
+                        bytes_total: total,
+                        files_done: 0,
+                        files_total: count as u64,
+                    });
+                    g.started = Some(std::time::Instant::now());
+                    for w in &warns {
+                        g.log(Level::Warn, w.clone());
+                    }
+                    g.log(
+                        Level::Info,
+                        format!("sending {count} file(s), {} to {addr}", human(total)),
+                    );
+                }
+
+                // A dedicated thread with its own runtime, exactly like the
+                // receiver. The obvious `tokio::spawn` here panicked with
+                // "there is no reactor running" the moment the engine was driven
+                // from anywhere that is not already inside a Tokio runtime —
+                // which is every test, and any other front end sharing this
+                // engine.
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        let _ = job.lock().unwrap_or_else(|e| e.into_inner()).take();
                         let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.mode = Mode::Idle;
                         g.error = Some(e.to_string());
@@ -839,6 +901,15 @@ impl Engine {
                     }
                 };
 
+                let cfg = SendConfig {
+                    code,
+                    streams,
+                    deadline: std::time::Duration::from_secs(60),
+                    device_name: device_name(),
+                    interrupt_after_bytes: None,
+                    corrupt_chunk_once: None,
+                };
+                let progress = Progress::new(total, count as u64);
                 let result = rt.block_on(run_send(
                     addr,
                     files,
@@ -870,6 +941,7 @@ impl Engine {
                         let bytes = report.bytes_sent;
                         let n = report.files.len();
                         g.mode = Mode::Idle;
+                        g.error = None;
                         g.rows = done_rows
                             .iter()
                             .map(|r| FileRow {
@@ -945,8 +1017,8 @@ impl Engine {
             g.log(Level::Info, "searching for receivers");
         }
         let inner = Arc::clone(&self.inner);
-        let _ = std::thread::Builder::new()
-            .name("mwri-drop-discover".into())
+        let spawned = std::thread::Builder::new()
+            .name("mwri-drop-discovery".into())
             .spawn(move || {
                 let peers =
                     discovery::discover(std::time::Duration::from_secs(4)).unwrap_or_default();
@@ -963,6 +1035,14 @@ impl Engine {
                 }
                 g.devices = list;
             });
+        if let Err(e) = spawned {
+            // Without this the "Find receivers" button stays disabled with
+            // "Searching..." forever: the flag was set before the spawn and
+            // nothing else would ever clear it.
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.busy_discovering = false;
+            g.log(Level::Error, format!("could not start discovery: {e}"));
+        }
     }
 }
 

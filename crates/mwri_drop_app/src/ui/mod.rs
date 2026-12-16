@@ -35,8 +35,8 @@ pub const BOLD: Font = Font {
 /// size readouts need anyway.
 ///
 /// Every `text(...)` in this crate must carry it. It is a render-time setting,
-/// so nothing here can assert it; the same constant is applied by hand in each
-/// screen.
+/// so no widget-tree test can assert it; `tests/shaping_coverage.rs` walks the
+/// sources instead and fails if a call site is missing `.shaping(SHAPING)`.
 pub const SHAPING: Shaping = Shaping::Advanced;
 
 /// What every screen is given. Kept to borrowed data so a screen cannot mutate
@@ -402,15 +402,22 @@ pub fn log_view<'a>(ctx: Ctx<'a>, lines: &[crate::engine::LogLine]) -> Element<'
 }
 
 fn format_time(t: std::time::SystemTime) -> String {
-    // A dependency-free clock: convert to local time through the OS is not
-    // available in std, so show elapsed-since-midnight in UTC as a stable,
-    // unambiguous stamp.
-    let secs = t
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let s = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    // Local time, not UTC. This was a UTC stamp with a comment saying local time
+    // was unavailable in std — which is true, and irrelevant: the user is
+    // staring at their own clock, and entries that read three and a half hours
+    // off for Tehran (or a day off past the date line) look like a bug in the
+    // transfer rather than a choice of time zone.
+    let dt = time::OffsetDateTime::from(t);
+    let offset = time::OffsetDateTime::now_local()
+        .map(|now| now.offset())
+        .unwrap_or(time::UtcOffset::UTC);
+    let local = dt.to_offset(offset);
+    format!(
+        "{:02}:{:02}:{:02}",
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
 }
 
 // ------------------------------------------------------------------ error bar

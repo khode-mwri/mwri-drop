@@ -51,3 +51,8 @@ strip = true
 [profile.bench]
 opt-level = 3
 lto = "thin"
+
+# iced 0.13 draws right-to-left text twice-aligned (see
+# vendor/iced_graphics/README.md). The fix is a backport from iced 0.14.
+[patch.crates-io]
+iced_graphics = { path = "vendor/iced_graphics" }
